@@ -1,4 +1,4 @@
-"""Zoetrope tests. Real ffmpeg + Chrome renders at tiny sizes; a local fake server stands in for
+"""Prism tests. Real ffmpeg + Chrome renders at tiny sizes; a local fake server stands in for
 OpenAI (Sora, TTS) and Google (Veo). Offline and free."""
 import json
 import os
@@ -11,16 +11,16 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "zoetrope.py"
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "prism.py"
 SECRET = "sk-test-" + "do-not-print"
 CALLS, MODE, MEDIA = [], {}, {}
 HAS_CHROME = any(shutil.which(n) for n in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")) \
-    or bool(os.environ.get("ZOETROPE_CHROME"))
+    or bool(os.environ.get("PRISM_CHROME"))
 
 # Paints red for t < 0.5, blue after: proves frames come from render(t), not from a clock.
 SCENE = """<!doctype html><html><body style="margin:0"><canvas id=c></canvas><script>
 const c = document.getElementById('c'), g = c.getContext('2d'); c.width = innerWidth; c.height = innerHeight;
-window.zoetrope = { duration: 1, render(t) { g.fillStyle = t < 0.5 ? '#ff0000' : '#0000ff'; g.fillRect(0, 0, c.width, c.height); } };
+window.prism = { duration: 1, render(t) { g.fillStyle = t < 0.5 ? '#ff0000' : '#0000ff'; g.fillRect(0, 0, c.width, c.height); } };
 </script></body></html>"""
 
 
@@ -85,7 +85,7 @@ class Fake(BaseHTTPRequestHandler):
         self.send(404, {"error": "nope"})
 
 
-class ZoetropeTest(unittest.TestCase):
+class PrismTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.media = Path(tempfile.mkdtemp())
@@ -123,8 +123,8 @@ class ZoetropeTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def z(self, *args, **env):
-        e = {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "GEMINI_", "GOOGLE_", "ZOETROPE_"))}
-        e.update(OPENAI_BASE_URL=self.url + "/v1", GEMINI_BASE_URL=self.url + "/v1beta", ZOETROPE_POLL_SECONDS="0.05")
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "GEMINI_", "GOOGLE_", "PRISM_"))}
+        e.update(OPENAI_BASE_URL=self.url + "/v1", GEMINI_BASE_URL=self.url + "/v1beta", PRISM_POLL_SECONDS="0.05")
         e.update(env)
         p = subprocess.run([sys.executable, str(SCRIPT), *args], env=e, capture_output=True, text=True,
                            timeout=300, cwd=self.dir)
@@ -147,7 +147,7 @@ class ZoetropeTest(unittest.TestCase):
 
     @unittest.skipUnless(HAS_CHROME, "needs Chrome")
     def test_render_reports_scene_errors(self):
-        (self.dir / "bad.html").write_text("<script>window.zoetrope={duration:1,render(t){throw new Error('boom at '+t)}}</script>")
+        (self.dir / "bad.html").write_text("<script>window.prism={duration:1,render(t){throw new Error('boom at '+t)}}</script>")
         p = self.z("render", "bad.html", "--size", "64x36", "--no-review")
         self.assertEqual(p.returncode, 1)
         self.assertIn("boom at 0", p.stderr)
@@ -156,7 +156,7 @@ class ZoetropeTest(unittest.TestCase):
     def test_build_full_pipeline_and_cache(self):
         sb = {"size": "160x90", "fps": 10, "music": "music.m4a", "transition_duration": 0.3, "voice": {"name": "nova"},
               "scenes": [
-                  {"html": "scene.html", "say": "Hello there, this is Zoetrope."},
+                  {"html": "scene.html", "say": "Hello there, this is Prism."},
                   {"image": "still.png", "duration": 1.2, "transition": "wipeleft"},
                   {"video": "clip.mp4", "duration": 1.5},
                   {"clip": "a drone shot over mountains", "duration": 4, "image": "still.png"}]}
@@ -173,11 +173,11 @@ class ZoetropeTest(unittest.TestCase):
         # voice 1.5s + 0.4 pad = 1.9, still 1.2, video 1.5, sora clip 3s (fake): minus 3 transitions of 0.3
         self.assertAlmostEqual(info["duration"], 1.9 + 1.2 + 1.5 + 3.0 - 0.9, delta=0.25)
         speech = json.loads([c for c in CALLS if c[1] == "/v1/audio/speech"][0][3])
-        self.assertEqual((speech["voice"], speech["input"]), ("nova", "Hello there, this is Zoetrope."))
+        self.assertEqual((speech["voice"], speech["input"]), ("nova", "Hello there, this is Prism."))
         sora = [c for c in CALLS if c[1] == "/v1/videos"][0]
         self.assertIn(b'name="input_reference"', sora[3])
         self.assertIn(b"1280x720", sora[3])
-        self.assertIn("Zoetrope", (self.dir / "story.srt").read_text())
+        self.assertIn("Prism", (self.dir / "story.srt").read_text())
         self.assertTrue((self.dir / "story-sheet.png").is_file())
         CALLS.clear()
         p = self.z("build", "story.json", "--no-review", OPENAI_API_KEY=SECRET)   # all cached: no billed calls

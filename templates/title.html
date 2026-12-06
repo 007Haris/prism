@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- Zoetrope scene: kinetic title on canvas. Copy, then edit TEXT, COLORS and the timeline in render(t). -->
+<!-- Prism scene: kinetic title on canvas. Copy, then edit TEXT, COLORS and the timeline in render(t). -->
 <html><head><meta charset="utf-8">
 <style>html,body{margin:0;height:100%;background:#0b0b12;overflow:hidden}canvas{display:block}</style>
 </head><body><canvas id="c"></canvas>
@@ -13,7 +13,7 @@ const clamp = (x) => Math.max(0, Math.min(1, x));
 const ease = (x) => 1 - Math.pow(1 - clamp(x), 3);            // easeOutCubic
 const span = (t, a, b) => clamp((t - a) / (b - a));             // 0..1 progress of t between a and b
 
-window.zoetrope = {
+window.prism = {
   duration: 4,
   render(t) {                                                    // pure function of t: no clocks, no Math.random
     g.fillStyle = COLORS.bg; g.fillRect(0, 0, W, H);

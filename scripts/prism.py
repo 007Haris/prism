@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zoetrope: make videos from Claude Code.
+"""Prism: make videos from Claude Code.
 
 Python 3.8+ standard library, plus ffmpeg and Chrome/Chromium. No npm.
   render  HTML scene (three.js, canvas, SVG, GSAP...) -> MP4, frame-exact via Chrome DevTools
@@ -36,22 +36,22 @@ FORMATS = {"youtube": (1920, 1080), "shorts": (1080, 1920), "square": (1080, 108
            "portrait": (1080, 1350), "4k": (3840, 2160)}
 TRANSITIONS = ["fade", "dissolve", "wipeleft", "wiperight", "slideleft", "slideup", "circleopen",
                "radial", "smoothleft", "zoomin", "fadeblack", "fadewhite"]
-KEY_VARS = ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ZOETROPE_VIDEO_PROVIDER"]
+KEY_VARS = ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "PRISM_VIDEO_PROVIDER"]
 
 
 # ---------------------------------------------------------------- basics
 
 def die(msg, code=1):
-    print(f"zoetrope: {msg}", file=sys.stderr)
+    print(f"prism: {msg}", file=sys.stderr)
     sys.exit(code)
 
 
 def warn(msg):
-    print(f"zoetrope: warning: {msg}", file=sys.stderr)
+    print(f"prism: warning: {msg}", file=sys.stderr)
 
 
 def note(msg):
-    print(f"zoetrope: {msg}", file=sys.stderr, flush=True)
+    print(f"prism: {msg}", file=sys.stderr, flush=True)
 
 
 def need(tool):
@@ -74,7 +74,7 @@ def ff_has(kind, name):
 
 @lru_cache(None)
 def vcodec():
-    env = os.environ.get("ZOETROPE_VCODEC")
+    env = os.environ.get("PRISM_VCODEC")
     if env:
         return tuple(env.split())
     if ff_has("encoders", "libx264"):
@@ -175,8 +175,8 @@ def multipart(fields, files):
 
 
 def poll(fetch, done, label):
-    interval = float(os.environ.get("ZOETROPE_POLL_SECONDS", 10))
-    deadline = time.time() + float(os.environ.get("ZOETROPE_CLIP_TIMEOUT", 1200))
+    interval = float(os.environ.get("PRISM_POLL_SECONDS", 10))
+    deadline = time.time() + float(os.environ.get("PRISM_CLIP_TIMEOUT", 1200))
     start, last = time.time(), 0.0
     while True:
         job = fetch()
@@ -204,7 +204,7 @@ def openai_auth():
 class WS:
     def __init__(self, url):
         u = urllib.parse.urlparse(url)
-        self.s = socket.create_connection((u.hostname, u.port), timeout=float(os.environ.get("ZOETROPE_FRAME_TIMEOUT", 120)))
+        self.s = socket.create_connection((u.hostname, u.port), timeout=float(os.environ.get("PRISM_FRAME_TIMEOUT", 120)))
         key = base64.b64encode(os.urandom(16)).decode()
         self.s.sendall((f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\nUpgrade: websocket\r\n"
                         f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
@@ -268,7 +268,7 @@ class WS:
 
 
 def find_chrome():
-    env = os.environ.get("ZOETROPE_CHROME")
+    env = os.environ.get("PRISM_CHROME")
     if env:
         return env
     for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "microsoft-edge"):
@@ -278,12 +278,12 @@ def find_chrome():
               "/Applications/Chromium.app/Contents/MacOS/Chromium"):
         if os.path.exists(p):
             return p
-    die("Chrome or Chromium not found. Install it or set ZOETROPE_CHROME to its path.", 2)
+    die("Chrome or Chromium not found. Install it or set PRISM_CHROME to its path.", 2)
 
 
 class Chrome:
     def __init__(self, w, h):
-        self.dir = tempfile.mkdtemp(prefix="zoetrope-chrome-")
+        self.dir = tempfile.mkdtemp(prefix="prism-chrome-")
         self.proc = subprocess.Popen(
             [find_chrome(), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.dir}",
              "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--mute-audio",
@@ -362,7 +362,7 @@ class QuietHandler(SimpleHTTPRequestHandler):
 
 
 def render_html(scene, out, w, h, fps, duration=None):
-    """Render an HTML scene that defines window.zoetrope.render(t). Returns the duration rendered."""
+    """Render an HTML scene that defines window.prism.render(t). Returns the duration rendered."""
     scene = Path(scene).resolve()
     if not scene.is_file():
         die(f"no such scene: {scene}", 2)
@@ -377,14 +377,14 @@ def render_html(scene, out, w, h, fps, duration=None):
         q = urllib.parse.urlencode({"w": w, "h": h, "fps": fps})
         chrome.call("Page.navigate", url=f"http://127.0.0.1:{srv.server_port}/{urllib.parse.quote(scene.name)}?{q}")
         deadline = time.time() + 60
-        while not chrome.eval("document.readyState === 'complete' && typeof (window.zoetrope || {}).render === 'function'"):
+        while not chrome.eval("document.readyState === 'complete' && typeof (window.prism || {}).render === 'function'"):
             if time.time() > deadline:
-                die(f"{scene.name} never defined window.zoetrope.render(t) within 60s{chrome.page_errors()}")
+                die(f"{scene.name} never defined window.prism.render(t) within 60s{chrome.page_errors()}")
             time.sleep(0.2)
-        chrome.eval("Promise.resolve(window.zoetrope.ready).then(() => document.fonts.ready).then(() => true)")
-        dur = duration or chrome.eval("Number(window.zoetrope.duration) || 0")
+        chrome.eval("Promise.resolve(window.prism.ready).then(() => document.fonts.ready).then(() => true)")
+        dur = duration or chrome.eval("Number(window.prism.duration) || 0")
         if not dur or dur <= 0:
-            die(f"{scene.name}: no duration; pass --duration or set window.zoetrope.duration", 2)
+            die(f"{scene.name}: no duration; pass --duration or set window.prism.duration", 2)
         frames = max(1, round(dur * fps))
         note(f"rendering {scene.name}: {frames} frames, {w}x{h} @ {fps} fps")
         enc = subprocess.Popen([need("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe",
@@ -392,7 +392,7 @@ def render_html(scene, out, w, h, fps, duration=None):
                                stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         step = max(1, frames // 10)
         for i in range(frames):
-            chrome.eval(f"Promise.resolve(window.zoetrope.render({i / fps!r})).then(() => new Promise(r => "
+            chrome.eval(f"Promise.resolve(window.prism.render({i / fps!r})).then(() => new Promise(r => "
                         f"requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))")
             png = base64.b64decode(chrome.call("Page.captureScreenshot", format="png")["data"])
             try:
@@ -428,7 +428,7 @@ def fit_image(src, w, h, tmpdir):
 
 
 def clip_provider(pref=None):
-    p = pref or os.environ.get("ZOETROPE_VIDEO_PROVIDER")
+    p = pref or os.environ.get("PRISM_VIDEO_PROVIDER")
     if p:
         if p not in ("sora", "veo"):
             die(f"unknown video provider '{p}' (sora, veo)", 2)
@@ -444,7 +444,7 @@ def run_sora(prompt, seconds, vertical, image, out, model=None):
     auth, base = openai_auth(), openai_base()
     size = "720x1280" if vertical else "1280x720"
     secs = snap(seconds, [4, 8, 12])
-    model = model or os.environ.get("ZOETROPE_SORA_MODEL", "sora-2")
+    model = model or os.environ.get("PRISM_SORA_MODEL", "sora-2")
     with tempfile.TemporaryDirectory() as tmp:
         files = [("input_reference", fit_image(image, *map(int, size.split("x")), tmp))] if image else []
         body, ctype = multipart({"model": model, "prompt": prompt, "seconds": str(secs), "size": size}, files)
@@ -462,7 +462,7 @@ def run_veo(prompt, seconds, vertical, image, out, model=None, negative=None):
     key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or die("GEMINI_API_KEY is not set", 2)
     base = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
     hdr = {"x-goog-api-key": key}
-    model = model or os.environ.get("ZOETROPE_VEO_MODEL", "veo-3.0-generate-001")
+    model = model or os.environ.get("PRISM_VEO_MODEL", "veo-3.0-generate-001")
     secs = snap(seconds, [4, 6, 8])
     inst = {"prompt": prompt}
     if image:
@@ -498,7 +498,7 @@ def make_clip(prompt, seconds, vertical, image, out, provider=None, model=None, 
 
 
 def tts(text, out, voice="alloy", style=None):
-    body = {"model": os.environ.get("ZOETROPE_TTS_MODEL", "gpt-4o-mini-tts"), "input": text, "voice": voice,
+    body = {"model": os.environ.get("PRISM_TTS_MODEL", "gpt-4o-mini-tts"), "input": text, "voice": voice,
             "response_format": "mp3"}
     if style:
         body["instructions"] = style
@@ -699,7 +699,7 @@ def cmd_clip(a):
               f"start-image={a.image or 'none'} (billed per second)")
         return
     slug = re.sub(r"[^a-z0-9]+", "-", a.prompt.lower()).strip("-")[:40].strip("-") or "clip"
-    out = unique(Path(a.out) if a.out else Path("zoetrope-clips") / f"{time.strftime('%Y-%m-%d_%H%M%S')}_{slug}.mp4")
+    out = unique(Path(a.out) if a.out else Path("prism-clips") / f"{time.strftime('%Y-%m-%d_%H%M%S')}_{slug}.mp4")
     out.parent.mkdir(parents=True, exist_ok=True)
     meta = make_clip(a.prompt, a.duration, vertical, a.image, out, a.provider, a.model, a.negative)
     out.with_suffix(".json").write_text(json.dumps({"prompt": a.prompt, "image": a.image, **meta}, indent=2) + "\n")
@@ -747,7 +747,7 @@ def cmd_build(a):
         warn("scenes have 'say' text but OPENAI_API_KEY is not set: building without voiceover")
         want_voice = False
     voice_cfg = voice_cfg if isinstance(voice_cfg, dict) else {}
-    work = root / ".zoetrope" / sb_path.stem
+    work = root / ".prism" / sb_path.stem
     work.mkdir(parents=True, exist_ok=True)
     out = root / (a.out or sb.get("output") or f"{sb_path.stem}.mp4")
 
@@ -771,7 +771,7 @@ def cmd_build(a):
         note(f"scene {i + 1}/{len(scenes)}: {kind}")
         voice, vdur = None, 0.0
         if want_voice and s.get("say"):
-            vk = digest(s["say"], voice_cfg, os.environ.get("ZOETROPE_TTS_MODEL"))
+            vk = digest(s["say"], voice_cfg, os.environ.get("PRISM_TTS_MODEL"))
             voice = work / f"voice-{vk}.mp3"
             if not voice.exists():
                 tmp = work / f"voice-{vk}.part.mp3"
@@ -842,7 +842,7 @@ def cmd_review(a):
 def cmd_status(a):
     for tool in ("ffmpeg", "ffprobe"):
         print(f"{tool}: {shutil.which(tool) or 'MISSING'}")
-    chrome = os.environ.get("ZOETROPE_CHROME") or next(
+    chrome = os.environ.get("PRISM_CHROME") or next(
         (shutil.which(n) for n in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome")
          if shutil.which(n)), None)
     print(f"chrome: {chrome or 'MISSING (needed for HTML scenes)'}")
@@ -851,7 +851,7 @@ def cmd_status(a):
         print(f"captions (libass): {'yes' if ff_has('filters', 'subtitles') else 'no, .srt only'}")
     for env in KEY_VARS:
         print(f"{env}: {'set' if os.environ.get(env) else 'not set'}")
-    ai = os.environ.get("ZOETROPE_VIDEO_PROVIDER") or ("sora" if os.environ.get("OPENAI_API_KEY") else
+    ai = os.environ.get("PRISM_VIDEO_PROVIDER") or ("sora" if os.environ.get("OPENAI_API_KEY") else
                                                        "veo" if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") else None)
     print(f"AI clips: {ai or 'off (set OPENAI_API_KEY or GEMINI_API_KEY)'}")
     print(f"voiceover: {'on (OpenAI TTS)' if os.environ.get('OPENAI_API_KEY') else 'off (set OPENAI_API_KEY)'}")
@@ -864,7 +864,7 @@ def cmd_formats(a):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="zoetrope", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="prism", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("render", help="HTML scene -> MP4")
@@ -873,7 +873,7 @@ def main():
     r.add_argument("--format", default="youtube")
     r.add_argument("--size", help="WxH, overrides --format")
     r.add_argument("--fps", type=int, default=30)
-    r.add_argument("--duration", type=float, help="seconds (default: window.zoetrope.duration)")
+    r.add_argument("--duration", type=float, help="seconds (default: window.prism.duration)")
     r.add_argument("--draft", action="store_true", help="half resolution, for quick previews")
     r.add_argument("--no-review", action="store_true")
 

@@ -1,6 +1,6 @@
-# Zoetrope
+# Prism
 
-A Claude Code skill for making videos. Ask Claude for "a 30-second YouTube Short explaining black holes" or "an intro for my channel with a spinning 3D logo". Zoetrope writes each scene as code (canvas, SVG, three.js or CSS), records it frame by frame in headless Chrome, and joins the scenes with ffmpeg. It can add a voiceover, burned-in captions, music, transitions and AI clips. Then it reviews the result before handing it to you.
+A Claude Code skill for making videos. Ask Claude for "a 30-second YouTube Short explaining black holes" or "an intro for my channel with a spinning 3D logo". Prism writes each scene as code (canvas, SVG, three.js or CSS), records it frame by frame in headless Chrome, and joins the scenes with ffmpeg. It can add a voiceover, burned-in captions, music, transitions and AI clips. Then it reviews the result before handing it to you.
 
 **Nothing to install for the skill itself.** It's one Python script that uses only the standard library, plus the `ffmpeg` and Chrome you probably already have. No Node, no npm, no Remotion license, no MCP server.
 
@@ -19,19 +19,19 @@ Without any API key you still get finished videos: code scenes, images, your own
 ## Install
 
 ```bash
-git clone https://github.com/007Haris/zoetrope ~/.claude/skills/zoetrope
+git clone https://github.com/007Haris/prism ~/.claude/skills/prism
 # Fedora: sudo dnf install ffmpeg   Ubuntu: sudo apt install ffmpeg   macOS: brew install ffmpeg
 export OPENAI_API_KEY=...   # optional: voiceover and Sora clips
 export GEMINI_API_KEY=...   # optional: Veo clips
 ```
 
-Restart Claude Code. Needs Python 3.8 or newer. Check your setup with `python3 ~/.claude/skills/zoetrope/scripts/zoetrope.py status`.
+Restart Claude Code. Needs Python 3.8 or newer. Check your setup with `python3 ~/.claude/skills/prism/scripts/prism.py status`.
 
 ## Use
 
 Just ask:
 
-| You say | Zoetrope does |
+| You say | Prism does |
 |---|---|
 | "Make a YouTube Short about how vaccines work" | Plans the scenes, writes each one, adds voice and captions, builds a 1080x1920 video and reviews it |
 | "Animate our logo in 3D for an intro" | Writes a three.js scene from the template and renders it |
@@ -44,12 +44,12 @@ Videos come with a `-sheet.png` contact sheet and, when there are captions, a `.
 ## Commands
 
 ```bash
-zoetrope.py render scene.html --format shorts [--draft]   # one HTML scene -> mp4
-zoetrope.py build story.json [--dry-run] [--draft] [--yes] # storyboard -> finished video
-zoetrope.py clip "prompt" --duration 8 [--image start.png] # one AI clip (billed)
-zoetrope.py voice "text" --voice nova --style "calm"       # one voiceover line
-zoetrope.py review video.mp4                               # contact sheet + checks
-zoetrope.py status | formats
+prism.py render scene.html --format shorts [--draft]   # one HTML scene -> mp4
+prism.py build story.json [--dry-run] [--draft] [--yes] # storyboard -> finished video
+prism.py clip "prompt" --duration 8 [--image start.png] # one AI clip (billed)
+prism.py voice "text" --voice nova --style "calm"       # one voiceover line
+prism.py review video.mp4                               # contact sheet + checks
+prism.py status | formats
 ```
 
 Formats: `youtube` 1920x1080, `shorts` 1080x1920, `square` 1080x1080, `portrait` 1080x1350, `4k` 3840x2160.
@@ -58,7 +58,7 @@ See [SKILL.md](SKILL.md) for the storyboard format and settings, and [references
 
 ## Costs
 
-Code scenes, images, music and your own footage cost nothing. TTS and AI clips are billed by OpenAI or Google. Zoetrope generates no clip without `--yes`, which Claude only passes after you approve the `--dry-run` plan. It caches every generated clip and voice line so a rebuild never pays twice.
+Code scenes, images, music and your own footage cost nothing. TTS and AI clips are billed by OpenAI or Google. Prism generates no clip without `--yes`, which Claude only passes after you approve the `--dry-run` plan. It caches every generated clip and voice line so a rebuild never pays twice.
 
 ## Test
 

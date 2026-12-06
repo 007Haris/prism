@@ -1,8 +1,8 @@
-# Writing Zoetrope scenes
+# Writing Prism scenes
 
-A scene is one HTML file. Zoetrope serves its folder on a local server, opens it in headless Chrome at the exact output size, and does this for each frame:
+A scene is one HTML file. Prism serves its folder on a local server, opens it in headless Chrome at the exact output size, and does this for each frame:
 
-1. calls `window.zoetrope.render(t)` with `t` = frame / fps, in seconds,
+1. calls `window.prism.render(t)` with `t` = frame / fps, in seconds,
 2. waits until the returned promise resolves and two animation frames have passed,
 3. takes a screenshot.
 
@@ -11,7 +11,7 @@ So the page never plays in real time. It only ever has to draw frame `t`.
 ## The contract
 
 ```js
-window.zoetrope = {
+window.prism = {
   duration: 6,            // seconds; --duration or the storyboard can make it longer
   ready: loadStuff(),     // optional promise; rendering waits for it (and for document.fonts.ready)
   render(t) { ... },      // draw the frame at time t; may return a promise

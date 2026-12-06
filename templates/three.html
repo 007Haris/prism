@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- Zoetrope scene: three.js 3D. Copy, then change the mesh, lights and camera path in render(t). -->
+<!-- Prism scene: three.js 3D. Copy, then change the mesh, lights and camera path in render(t). -->
 <html><head><meta charset="utf-8">
 <style>html,body{margin:0;height:100%;background:#05060a;overflow:hidden}canvas{display:block}</style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js"}}</script>
@@ -37,7 +37,7 @@ const rim = new THREE.PointLight("#38bdf8", 30); rim.position.set(-4, -1, -3); s
 
 const ease = (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;   // easeInOutCubic
 
-window.zoetrope = {
+window.prism = {
   duration: 6,
   render(t) {                                                  // pure function of t: no clocks
     const p = ease(Math.min(1, t / this.duration));
