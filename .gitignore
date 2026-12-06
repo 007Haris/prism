@@ -1,0 +1,5 @@
+__pycache__/
+.zoetrope/
+*.mp4
+*.srt
+*-sheet.png

@@ -1,0 +1,35 @@
+<!doctype html>
+<!-- Zoetrope scene: kinetic title on canvas. Copy, then edit TEXT, COLORS and the timeline in render(t). -->
+<html><head><meta charset="utf-8">
+<style>html,body{margin:0;height:100%;background:#0b0b12;overflow:hidden}canvas{display:block}</style>
+</head><body><canvas id="c"></canvas>
+<script>
+const TEXT = ["MAKE", "VIDEOS", "WITH CODE"];
+const COLORS = { bg: "#0b0b12", ink: "#f5f3ff", accent: "#ff5c39" };
+
+const c = document.getElementById("c"), g = c.getContext("2d");
+const W = c.width = innerWidth, H = c.height = innerHeight, S = Math.min(W, H);
+const clamp = (x) => Math.max(0, Math.min(1, x));
+const ease = (x) => 1 - Math.pow(1 - clamp(x), 3);            // easeOutCubic
+const span = (t, a, b) => clamp((t - a) / (b - a));             // 0..1 progress of t between a and b
+
+window.zoetrope = {
+  duration: 4,
+  render(t) {                                                    // pure function of t: no clocks, no Math.random
+    g.fillStyle = COLORS.bg; g.fillRect(0, 0, W, H);
+    const bar = ease(span(t, 0.2, 1.0));                          // accent bar grows
+    g.fillStyle = COLORS.accent;
+    g.fillRect(W / 2 - S * 0.3 * bar, H / 2 + S * 0.2, S * 0.6 * bar, S * 0.012);
+    g.textAlign = "center"; g.textBaseline = "middle";
+    TEXT.forEach((word, i) => {
+      const p = ease(span(t, 0.3 + i * 0.35, 0.9 + i * 0.35));   // each line slides up and fades in
+      const out = ease(span(t, 3.4, 3.9));                        // everything fades out at the end
+      g.globalAlpha = p * (1 - out);
+      g.fillStyle = i === TEXT.length - 1 ? COLORS.accent : COLORS.ink;
+      g.font = `800 ${S * 0.11}px system-ui, sans-serif`;
+      g.fillText(word, W / 2, H / 2 - S * 0.17 + i * S * 0.13 + (1 - p) * S * 0.05);
+    });
+    g.globalAlpha = 1;
+  },
+};
+</script></body></html>

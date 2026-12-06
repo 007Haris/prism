@@ -1,0 +1,52 @@
+<!doctype html>
+<!-- Zoetrope scene: three.js 3D. Copy, then change the mesh, lights and camera path in render(t). -->
+<html><head><meta charset="utf-8">
+<style>html,body{margin:0;height:100%;background:#05060a;overflow:hidden}canvas{display:block}</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js"}}</script>
+</head><body>
+<script type="module">
+import * as THREE from "three";
+
+const W = innerWidth, H = innerHeight;
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setSize(W, H); renderer.setPixelRatio(1);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color("#05060a");
+scene.fog = new THREE.Fog("#05060a", 6, 16);
+const camera = new THREE.PerspectiveCamera(W > H ? 40 : 60, W / H, 0.1, 100);
+
+const knot = new THREE.Mesh(
+  new THREE.TorusKnotGeometry(1, 0.32, 256, 32),
+  new THREE.MeshStandardMaterial({ color: "#ff5c39", metalness: 0.6, roughness: 0.25 }));
+scene.add(knot);
+
+// Seeded random, so every render of the same t is identical.
+let seed = 7; const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const stars = new THREE.Points(
+  new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(
+    Array.from({ length: 1500 * 3 }, () => (rand() - 0.5) * 30), 3)),
+  new THREE.PointsMaterial({ color: "#9aa4ff", size: 0.03 }));
+scene.add(stars);
+
+scene.add(new THREE.HemisphereLight("#9aa4ff", "#1a0f0a", 0.6));
+const key = new THREE.DirectionalLight("#ffffff", 2.5); key.position.set(3, 4, 5); scene.add(key);
+const rim = new THREE.PointLight("#38bdf8", 30); rim.position.set(-4, -1, -3); scene.add(rim);
+
+const ease = (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;   // easeInOutCubic
+
+window.zoetrope = {
+  duration: 6,
+  render(t) {                                                  // pure function of t: no clocks
+    const p = ease(Math.min(1, t / this.duration));
+    knot.rotation.set(t * 0.6, t * 0.9, 0);
+    knot.scale.setScalar(0.6 + 0.4 * ease(Math.min(1, t / 1.2)));
+    stars.rotation.y = t * 0.03;
+    camera.position.set(Math.sin(p * Math.PI) * 2.5, 0.6, 7 - p * 2);   // slow dolly-in with an arc
+    camera.lookAt(0, 0, 0);
+    renderer.render(scene, camera);
+  },
+};
+</script></body></html>
