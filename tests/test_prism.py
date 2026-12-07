@@ -1,5 +1,5 @@
 """Prism tests. Real ffmpeg + Chrome renders at tiny sizes; a local fake server stands in for
-OpenAI (Sora, TTS) and Google (Veo). Offline and free."""
+OpenAI (Sora) and Google (Veo), and a fake audio helper stands in for Kokoro. Offline and free."""
 import json
 import os
 import shutil
@@ -110,6 +110,14 @@ class PrismTest(unittest.TestCase):
         cls.srv.shutdown()
         shutil.rmtree(cls.media)
 
+    FAKE_AUDIO = r"""#!/usr/bin/env bash
+# Stands in for the Kokoro env: logs its arguments, writes a 1.5 s tone (music: the asked duration).
+shift; echo "$*" >> "$(dirname "$0")/audio.log"
+cmd=$1; dur=1.5; out=
+while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift;; --duration) dur=$2; shift;; esac; shift; done
+exec ffmpeg -hide_banner -loglevel error -y -f lavfi -i "sine=f=330:duration=$dur" -ar 24000 "$out"
+"""
+
     def setUp(self):
         CALLS.clear()
         MODE.clear()
@@ -118,13 +126,21 @@ class PrismTest(unittest.TestCase):
         (self.dir / "scene.html").write_text(SCENE)
         for f in ("still.png", "music.m4a", "clip.mp4"):
             shutil.copy(self.media / f, self.dir / f)
+        self.fake = self.dir / "fake-audio.sh"
+        self.fake.write_text(self.FAKE_AUDIO)
+        self.fake.chmod(0o755)
+
+    def audio_log(self):
+        log = self.dir / "audio.log"
+        return log.read_text().splitlines() if log.exists() else []
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def z(self, *args, **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "GEMINI_", "GOOGLE_", "PRISM_"))}
-        e.update(OPENAI_BASE_URL=self.url + "/v1", GEMINI_BASE_URL=self.url + "/v1beta", PRISM_POLL_SECONDS="0.05")
+        e.update(OPENAI_BASE_URL=self.url + "/v1", GEMINI_BASE_URL=self.url + "/v1beta", PRISM_POLL_SECONDS="0.05",
+                 PRISM_HOME=str(self.dir / "no-home"), PRISM_PYTHON=str(self.fake))
         e.update(env)
         p = subprocess.run([sys.executable, str(SCRIPT), *args], env=e, capture_output=True, text=True,
                            timeout=300, cwd=self.dir)
@@ -154,7 +170,7 @@ class PrismTest(unittest.TestCase):
 
     @unittest.skipUnless(HAS_CHROME, "needs Chrome")
     def test_build_full_pipeline_and_cache(self):
-        sb = {"size": "160x90", "fps": 10, "music": "music.m4a", "transition_duration": 0.3, "voice": {"name": "nova"},
+        sb = {"size": "160x90", "fps": 10, "music": "music.m4a", "transition_duration": 0.3, "voice": {"name": "bm_george", "speed": 1.1},
               "scenes": [
                   {"html": "scene.html", "say": "Hello there, this is Prism."},
                   {"image": "still.png", "duration": 1.2, "transition": "wipeleft"},
@@ -172,8 +188,11 @@ class PrismTest(unittest.TestCase):
         self.assertTrue(info["audio"])
         # voice 1.5s + 0.4 pad = 1.9, still 1.2, video 1.5, sora clip 3s (fake): minus 3 transitions of 0.3
         self.assertAlmostEqual(info["duration"], 1.9 + 1.2 + 1.5 + 3.0 - 0.9, delta=0.25)
-        speech = json.loads([c for c in CALLS if c[1] == "/v1/audio/speech"][0][3])
-        self.assertEqual((speech["voice"], speech["input"]), ("nova", "Hello there, this is Prism."))
+        log = self.audio_log()
+        self.assertEqual(len(log), 1)
+        self.assertTrue(log[0].startswith("voice Hello there, this is Prism. -o "), log)
+        self.assertTrue(log[0].endswith(" --voice bm_george --speed 1.1"), log)
+        self.assertEqual([c for c in CALLS if c[1] == "/v1/audio/speech"], [])   # voice is local, never OpenAI
         sora = [c for c in CALLS if c[1] == "/v1/videos"][0]
         self.assertIn(b'name="input_reference"', sora[3])
         self.assertIn(b"1280x720", sora[3])
@@ -183,6 +202,30 @@ class PrismTest(unittest.TestCase):
         p = self.z("build", "story.json", "--no-review", OPENAI_API_KEY=SECRET)   # all cached: no billed calls
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual([c for c in CALLS if c[0] == "POST"], [])
+        self.assertEqual(len(self.audio_log()), 1)                              # voice line cached too
+
+    @unittest.skipUnless(HAS_CHROME, "needs Chrome")
+    def test_build_voice_and_mood_music_without_keys(self):
+        sb = {"size": "160x90", "fps": 10, "music": "upbeat", "scenes": [{"html": "scene.html", "say": "No keys needed."}]}
+        (self.dir / "s.json").write_text(json.dumps(sb))
+        p = self.z("build", "s.json", "--no-review")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(probe(self.dir / "s.mp4")["audio"])
+        self.assertEqual([l.split()[0] for l in self.audio_log()], ["voice", "music"])
+        self.assertIn("--mood upbeat", self.audio_log()[1])
+        self.assertEqual(CALLS, [])
+
+    def test_voice_and_music_commands(self):
+        p = self.z("voice", "Hi.", "-o", "v.wav", "--voice", "af_bella")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue((self.dir / "v.wav").is_file())
+        p = self.z("music", "--mood", "calm", "--duration", "3", "-o", "m.wav")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("(3.00s)", p.stdout)
+        self.assertEqual(self.z("music", "--mood", "nope").returncode, 2)
+        p = self.z("voice", "Hi.", PRISM_PYTHON="")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("setup.sh", p.stderr)
 
     def test_build_dry_run_and_validation(self):
         (self.dir / "s.json").write_text(json.dumps({"scenes": [{"clip": "x", "duration": 8}, {"html": "scene.html"}]}))

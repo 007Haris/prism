@@ -4,7 +4,8 @@
 Python 3.8+ standard library, plus ffmpeg and Chrome/Chromium. No npm.
   render  HTML scene (three.js, canvas, SVG, GSAP...) -> MP4, frame-exact via Chrome DevTools
   clip    AI video clip with OpenAI Sora or Google Veo
-  voice   voiceover with OpenAI TTS
+  voice   voiceover with Kokoro, a local voice model (no API key)
+  music   generated music bed by mood (no API key)
   build   storyboard JSON -> finished video (voice, captions, music, transitions)
   review  contact sheet + checks (black frames, silence, clipping)
 """
@@ -37,6 +38,9 @@ FORMATS = {"youtube": (1920, 1080), "shorts": (1080, 1920), "square": (1080, 108
 TRANSITIONS = ["fade", "dissolve", "wipeleft", "wiperight", "slideleft", "slideup", "circleopen",
                "radial", "smoothleft", "zoomin", "fadeblack", "fadewhite"]
 KEY_VARS = ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "PRISM_VIDEO_PROVIDER"]
+MOODS = ["calm", "upbeat", "tense", "dreamy"]
+AUDIO = Path(__file__).resolve().with_name("audio.py")
+PRISM_HOME = Path(os.environ.get("PRISM_HOME", Path.home() / ".prism"))
 
 
 # ---------------------------------------------------------------- basics
@@ -497,14 +501,28 @@ def make_clip(prompt, seconds, vertical, image, out, provider=None, model=None, 
     return meta
 
 
-def tts(text, out, voice="alloy", style=None):
-    body = {"model": os.environ.get("PRISM_TTS_MODEL", "gpt-4o-mini-tts"), "input": text, "voice": voice,
-            "response_format": "mp3"}
-    if style:
-        body["instructions"] = style
-    data = http(openai_base() + "/audio/speech", json.dumps(body).encode(),
-                {"Content-Type": "application/json", **openai_auth()})
-    Path(out).write_bytes(data)
+def audio_python():
+    """The private Python env from scripts/setup.sh (numpy + kokoro-onnx), or PRISM_PYTHON."""
+    if os.environ.get("PRISM_PYTHON"):
+        return os.environ["PRISM_PYTHON"]
+    py = PRISM_HOME / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    return str(py) if py.exists() else None
+
+
+def voice_ready():
+    return bool(os.environ.get("PRISM_PYTHON")) or bool(
+        audio_python() and (PRISM_HOME / "kokoro" / "kokoro-v1.0.onnx").is_file())
+
+
+def audio(*args):
+    py = audio_python() or die(f"local audio is not set up: run bash {AUDIO.with_name('setup.sh')}", 2)
+    p = subprocess.run([py, str(AUDIO), *map(str, args)], capture_output=True, text=True)
+    if p.returncode:
+        die(f"audio failed ({p.returncode}): {(p.stderr or p.stdout).strip()}")
+
+
+def tts(text, out, voice="af_heart", speed=1.0):
+    audio("voice", text, "-o", out, "--voice", voice, "--speed", speed)
 
 
 def still_clip(image, out, w, h, fps, dur, zoom=True):
@@ -708,7 +726,15 @@ def cmd_clip(a):
 
 def cmd_voice(a):
     out = unique(Path(a.out))
-    tts(a.text, out, a.voice, a.style)
+    tts(a.text, out, a.voice, a.speed)
+    print(f"{out.resolve()}  ({probe(out)['duration']:.2f}s)")
+
+
+def cmd_music(a):
+    if a.mood not in MOODS:
+        die(f"unknown mood {a.mood!r}. Moods: {', '.join(MOODS)}", 2)
+    out = unique(Path(a.out))
+    audio("music", "-o", out, "--mood", a.mood, "--duration", a.duration, "--seed", a.seed)
     print(f"{out.resolve()}  ({probe(out)['duration']:.2f}s)")
 
 
@@ -743,8 +769,9 @@ def cmd_build(a):
             die(f"unknown transition '{s['transition']}'. Use one of: {', '.join(TRANSITIONS)}", 2)
     voice_cfg = sb.get("voice", {})
     want_voice = any(s.get("say") for s in scenes) and voice_cfg is not False
-    if want_voice and not os.environ.get("OPENAI_API_KEY"):
-        warn("scenes have 'say' text but OPENAI_API_KEY is not set: building without voiceover")
+    if want_voice and not voice_ready():
+        warn(f"scenes have 'say' text but the local voice is not set up (run bash {AUDIO.with_name('setup.sh')}): "
+             "building without voiceover")
         want_voice = False
     voice_cfg = voice_cfg if isinstance(voice_cfg, dict) else {}
     work = root / ".prism" / sb_path.stem
@@ -771,11 +798,11 @@ def cmd_build(a):
         note(f"scene {i + 1}/{len(scenes)}: {kind}")
         voice, vdur = None, 0.0
         if want_voice and s.get("say"):
-            vk = digest(s["say"], voice_cfg, os.environ.get("PRISM_TTS_MODEL"))
-            voice = work / f"voice-{vk}.mp3"
+            vk = digest(s["say"], voice_cfg)
+            voice = work / f"voice-{vk}.wav"
             if not voice.exists():
-                tmp = work / f"voice-{vk}.part.mp3"
-                tts(s["say"], tmp, voice_cfg.get("name", "alloy"), voice_cfg.get("style"))
+                tmp = work / f"voice-{vk}.part.wav"
+                tts(s["say"], tmp, voice_cfg.get("name", "af_heart"), voice_cfg.get("speed", 1.0))
                 tmp.replace(voice)
             vdur = probe(voice)["duration"]
         need_d = vdur + 0.4 if voice else 0.0
@@ -825,8 +852,16 @@ def cmd_build(a):
             warn(f"this ffmpeg has no subtitles filter (libass): captions saved to {out.with_suffix('.srt')} only")
             ass = None
     music = root / sb["music"] if sb.get("music") else None
+    if music and not music.is_file() and sb["music"] in MOODS:
+        total = probe(joined)["duration"]
+        seed = int(sb.get("music_seed", 1))
+        music = work / f"music-{digest(sb['music'], seed, round(total, 2))}.wav"
+        if not music.exists():
+            tmp = work / (music.stem + ".part.wav")
+            audio("music", "-o", tmp, "--mood", sb["music"], "--duration", f"{total:.2f}", "--seed", seed)
+            tmp.replace(music)
     if music and not music.is_file():
-        die(f"missing file: {music}", 2)
+        die(f"missing file: {music} (or use a mood: {', '.join(MOODS)})", 2)
     tmp_out = out.with_name(out.stem + ".part.mp4")
     finish(joined, tmp_out, work, ass, music, float(sb.get("music_volume", 0.15)))
     tmp_out.replace(out)
@@ -854,7 +889,7 @@ def cmd_status(a):
     ai = os.environ.get("PRISM_VIDEO_PROVIDER") or ("sora" if os.environ.get("OPENAI_API_KEY") else
                                                        "veo" if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") else None)
     print(f"AI clips: {ai or 'off (set OPENAI_API_KEY or GEMINI_API_KEY)'}")
-    print(f"voiceover: {'on (OpenAI TTS)' if os.environ.get('OPENAI_API_KEY') else 'off (set OPENAI_API_KEY)'}")
+    print(f"voice + music: {'ready (local Kokoro)' if voice_ready() else 'not set up (run bash ' + str(AUDIO.with_name('setup.sh')) + ')'}")
 
 
 def cmd_formats(a):
@@ -888,11 +923,17 @@ def main():
     c.add_argument("-o", "--out")
     c.add_argument("--dry-run", action="store_true")
 
-    v = sub.add_parser("voice", help="voiceover with OpenAI TTS")
+    v = sub.add_parser("voice", help="voiceover with Kokoro (local, no API key)")
     v.add_argument("text")
-    v.add_argument("-o", "--out", default="voice.mp3")
-    v.add_argument("--voice", default="alloy")
-    v.add_argument("--style", help="delivery instructions, e.g. 'warm, upbeat, fast'")
+    v.add_argument("-o", "--out", default="voice.wav")
+    v.add_argument("--voice", default="af_heart", help="Kokoro voice, e.g. af_heart, am_michael, bf_emma, bm_george")
+    v.add_argument("--speed", type=float, default=1.0, help="0.5 to 2.0 (default 1.0)")
+
+    mu = sub.add_parser("music", help="generated music bed (local, no API key)")
+    mu.add_argument("--mood", default="calm", help=f"one of: {', '.join(MOODS)}")
+    mu.add_argument("--duration", type=float, default=30.0, help="seconds (default 30)")
+    mu.add_argument("--seed", type=int, default=1, help="same seed, same track")
+    mu.add_argument("-o", "--out", default="music.wav")
 
     b = sub.add_parser("build", help="storyboard JSON -> finished video")
     b.add_argument("storyboard")
@@ -912,7 +953,7 @@ def main():
     sub.add_parser("status", help="tools and providers (never prints keys)")
     sub.add_parser("formats", help="list formats and transitions")
     a = ap.parse_args()
-    {"render": cmd_render, "clip": cmd_clip, "voice": cmd_voice, "build": cmd_build, "review": cmd_review,
+    {"render": cmd_render, "clip": cmd_clip, "voice": cmd_voice, "music": cmd_music, "build": cmd_build, "review": cmd_review,
      "status": cmd_status, "formats": cmd_formats}[a.cmd](a)
 
 
