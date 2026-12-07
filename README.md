@@ -55,7 +55,7 @@ prism.py review video.mp4                               # contact sheet + checks
 prism.py status | formats
 ```
 
-Formats: `youtube` 1920x1080, `shorts` 1080x1920, `square` 1080x1080, `portrait` 1080x1350, `4k` 3840x2160.
+Formats: `youtube` 1920x1080, `shorts` 1080x1920, `square` 1080x1080, `portrait` 1080x1350, `4k` 3840x2160, `dci` 4096x2160 (DCI 4K cinema). Videos can be any length; a 24-minute video is supported, music for long videos is a repeating ~90 s loop.
 
 See [SKILL.md](SKILL.md) for the storyboard format and settings, and [references/scenes.md](references/scenes.md) for writing scenes.
 

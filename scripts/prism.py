@@ -34,7 +34,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 FORMATS = {"youtube": (1920, 1080), "shorts": (1080, 1920), "square": (1080, 1080),
-           "portrait": (1080, 1350), "4k": (3840, 2160)}
+           "portrait": (1080, 1350), "4k": (3840, 2160), "dci": (4096, 2160)}
 TRANSITIONS = ["fade", "dissolve", "wipeleft", "wiperight", "slideleft", "slideup", "circleopen",
                "radial", "smoothleft", "zoomin", "fadeblack", "fadewhite"]
 KEY_VARS = ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "PRISM_VIDEO_PROVIDER"]

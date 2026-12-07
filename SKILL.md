@@ -12,7 +12,7 @@ Script: `scripts/prism.py` in this skill's folder (normally `~/.claude/skills/pr
 ## 1. Pin the brief
 
 Before you build anything, settle these. Ask only for what you can't infer, in one message:
-- **Format:** `youtube` 1920x1080, `shorts` 1080x1920 (Shorts, TikTok, Reels), `square` 1080x1080, `portrait` 1080x1350, `4k`.
+- **Format:** `youtube` 1920x1080, `shorts` 1080x1920 (Shorts, TikTok, Reels), `square` 1080x1080, `portrait` 1080x1350 (Instagram/Facebook feed), `4k` 3840x2160, `dci` 4096x2160 (cinema). Any length up to 24 minutes and beyond; long renders take time (about one frame per screenshot).
 - **Length** and **scene list:** one line per scene with what the viewer sees and hears.
 - **Voiceover and music?** Both are local and free. If `status` says voice + music are not set up, run `bash <skill>/scripts/setup.sh` once. Use `"voice": false` for a silent video.
 - **AI clips?** They are billed and slow (minutes per clip). Use code scenes unless the user wants photoreal footage.

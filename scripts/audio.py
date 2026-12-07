@@ -107,14 +107,19 @@ def cmd_music(a):
     m, rng = MOODS[a.mood], np.random.default_rng(a.seed)
     beat = 60.0 / m["bpm"]
     bar = 4 * beat
-    n = int(a.duration * SR)
+    # Long tracks: compose a ~90 s loop of whole chord cycles and repeat it, so memory stays flat up to an hour.
+    cycle = len(m["prog"]) * bar
+    loop = cycle * max(1, round(90 / cycle))
+    looped = a.duration > loop + 30
+    comp = loop if looped else a.duration
+    n = int((comp + (bar if looped else 0)) * SR)   # looped: one extra bar of ringing tail, folded onto the start
     t = np.arange(n) / SR
     pad, lead, low, hits = (np.zeros(n) for _ in range(4))
     # the seed picks a key shift and a chord order rotation, so seeds sound different but stay in the mood
     shift = int(rng.integers(-3, 4))
     r = int(rng.integers(len(m["prog"])))
     prog = m["prog"][r:] + m["prog"][:r]
-    bars = int(np.ceil(a.duration / bar)) + 1
+    bars = round(comp / bar) if looped else int(np.ceil(a.duration / bar)) + 1
     for b in range(bars):
         root, ivs = prog[b % len(prog)]
         root += shift
@@ -170,10 +175,23 @@ def cmd_music(a):
         mix_l = mix_l + 0.5 * hits / np.abs(hits).max()
         mix_r = mix_r + 0.5 * hits / np.abs(hits).max()
     st = np.stack([mix_l, mix_r], axis=1)
-    fade = np.minimum(1.0, np.minimum(t / 1.0, np.maximum(0.0, a.duration - t) / 2.0))
-    st *= fade[:, None]
+    if looped:
+        k = int(comp * SR)
+        st[:n - k] += st[k:]
+        st = st[:k]
     peak = np.abs(st).max()
-    write_wav(a.out, st * (0.7 / peak) if peak > 0 else st, SR)
+    st = (st * (0.7 / peak) if peak > 0 else st).astype(np.float32)
+    total, k = int(a.duration * SR), len(st)
+    with wave.open(str(a.out), "wb") as w:   # streamed in 10 s chunks
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        for i in range(0, total, 10 * SR):
+            idx = np.arange(i, min(total, i + 10 * SR))
+            tt = idx / SR
+            fade = np.minimum(1.0, np.minimum(tt / 1.0, np.maximum(0.0, a.duration - tt) / 2.0))
+            x = np.clip(st[idx % k] * fade[:, None], -1, 1)
+            w.writeframes((x * 32767).astype("<i2").tobytes())
     print(f"{a.out}  {a.duration:.2f}s  {a.mood} seed {a.seed}")
 
 

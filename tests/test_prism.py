@@ -270,6 +270,12 @@ exec ffmpeg -hide_banner -loglevel error -y -f lavfi -i "sine=f=330:duration=$du
         self.assertIn("black frames", p.stdout)
         self.assertIn("silent", p.stdout)
 
+    def test_formats_cover_every_size(self):
+        out = self.z("formats").stdout
+        for name, size in [("youtube", "1920x1080"), ("4k", "3840x2160"), ("shorts", "1080x1920"),
+                           ("portrait", "1080x1350"), ("square", "1080x1080"), ("dci", "4096x2160")]:
+            self.assertRegex(out, rf"{name}\s+{size}")
+
     def test_status_hides_keys(self):
         p = self.z("status", OPENAI_API_KEY=SECRET)
         self.assertIn("OPENAI_API_KEY: set", p.stdout)
