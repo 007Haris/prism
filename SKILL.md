@@ -10,6 +10,7 @@ Prism makes videos from code. Every scene is an HTML page that draws frame `t` o
 Script: `scripts/prism.py` in this skill's folder (normally `~/.claude/skills/prism/scripts/prism.py`), written `<script>` below. It needs Python 3.8+, `ffmpeg` and Chrome or Chromium. Voice, music and the editing commands use a private env made once by `bash <skill>/scripts/setup.sh` (Kokoro voice, faster-whisper, yt-dlp; about 500 MB, no account). Run `python3 <script> status` first.
 
 ## 0. Ask before building (always)
+Ask on every video request, including remakes and "the same video again": never reuse earlier answers without asking. Show the last choice as "(last time)" in the options.
 
 Whenever the user asks for a new video, even with a full script, ask before building anything. Use AskUserQuestion in two rounds, up to 4 questions per round. Skip a question only if the user already answered it. Read the script first so you can suggest options that fit it, and put the best fit first with "(Recommended)".
 
