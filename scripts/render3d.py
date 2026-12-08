@@ -51,6 +51,8 @@ def render(spec, root, frames_dir, w, h, fps, dur, note, pause):
     motion = (root / spec["motion"]).read_text() if spec.get("motion") else None
     n = max(1, round(dur * fps))
     frames_dir.mkdir(parents=True, exist_ok=True)
+    if all((p := frames_dir / f"f-{f:05d}.png").exists() and p.stat().st_size for f in range(n)):
+        return n   # an earlier run finished every frame: no need to rebuild the asset
     work = frames_dir / "stack"
     if work.exists():
         shutil.rmtree(work)
@@ -99,9 +101,10 @@ def render(spec, root, frames_dir, w, h, fps, dur, note, pause):
                 note(f"3d: frame {f + 1}/{n}")
             u = f / (n - 1) if n > 1 else 0.0
             j.call("tx", action="rollback", tag="rest")
-            # the BoneDry clip is stretched over the scene; the camera orbits `orbit` degrees around the subject
+            # the BoneDry clip is stretched over the scene (first to last pose); the camera orbits `orbit` degrees
+            # around the subject, stepping f/n so a 360 loop doesn't show the same angle on its first and last frame
             pose = pose_code(tracks, children, round(u * (len(times) - 1))) + "\n" if motion else ""
-            j.call("eval", code=f'camera(fov={fov}) | frame(fill={fill},az={az0 + orbit * u:.3f},el={el})\n{pose}'
+            j.call("eval", code=f'camera(fov={fov}) | frame(fill={fill},az={az0 + orbit * f / n:.3f},el={el})\n{pose}'
                                 f'render(engine="{engine}",res=({w},{h}),tone="agx"{extra})', strict=strict)
             tmp = out.with_suffix(".part.png")
             j.call("export", path=str(tmp))

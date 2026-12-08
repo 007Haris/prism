@@ -28,7 +28,18 @@ window.prism = { duration: 1, render(t) { const g = c.getContext('2d');
 </script></body></html>"""
 
 # Stands in for the Kokoro env: logs its arguments, writes a 1.5 s tone (music: the asked duration).
+# A batch ("voices JOBS.json") logs one "voice ..." line per job.
 FAKE_AUDIO = r"""#!/usr/bin/env bash
+if [ "$2" = voices ]; then
+  exec python3 - "$3" "$(dirname "$0")/audio.log" <<'PY'
+import json, subprocess, sys
+for j in json.load(open(sys.argv[1])):
+    with open(sys.argv[2], "a") as log:
+        log.write(f"voice {j['text']} -o {j['out']} --voice {j['voice']} --speed {j['speed']} --pitch {j['pitch']}\n")
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=330:duration=1.5",
+                    "-ar", "24000", j["out"]], check=True)
+PY
+fi
 echo "$*" >> "$(dirname "$0")/audio.log"
 out=""; dur=1.5
 while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; --duration) dur="$2"; shift;; esac; shift; done
@@ -94,7 +105,7 @@ class PrismTest(unittest.TestCase):
     def z(self, *args, python=None):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "GEMINI_", "GOOGLE_", "PRISM_"))}
         e.update(PRISM_HOME=str(self.dir / "home"), PRISM_PYTHON=str(python or self.fake),
-                 PRISM_OUT_DIR=str(self.dir), TMPDIR=str(self.dir))
+                 PRISM_OUT_DIR=str(self.dir), TMPDIR=str(self.dir), STACK_REPOS=str(render3d.REPOS))
         return subprocess.run([sys.executable, str(SCRIPT), *map(str, args)], env=e, capture_output=True,
                               text=True, timeout=300, cwd=self.dir)
 
@@ -144,8 +155,9 @@ class PrismTest(unittest.TestCase):
         info = probe(self.dir / "story.mp4")
         self.assertEqual(info["size"], (160, 90))
         self.assertTrue(info["audio"])
-        # voice 1.5+0.4 pad, image max(1.2, 1.5+0.4), video 1.5, minus 2 transitions of 0.3
-        self.assertAlmostEqual(info["duration"], 1.9 + 1.9 + 1.5 - 0.6, delta=0.3)
+        # voice 1.5 + 0.4 pad + 0.3 so the next crossfade misses it, image max(1.2, 2.2), video 1.5,
+        # minus 2 transitions of 0.3
+        self.assertAlmostEqual(info["duration"], 2.2 + 2.2 + 1.5 - 0.6, delta=0.3)
         log = self.audio_log()
         voices = [l for l in log if " voice " in f" {l} "]
         self.assertEqual(len(voices), 2, log)

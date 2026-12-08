@@ -9,6 +9,7 @@ Python 3.8+ standard library, plus ffmpeg and Chrome/Chromium. No npm.
   review  contact sheet + checks (black frames, silence, clipping)
 """
 import argparse
+import atexit
 import base64
 import hashlib
 import json
@@ -26,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from functools import lru_cache, partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -156,7 +158,10 @@ def venc():
 
 
 def scene_enc():
-    """Intermediate scene renders are re-encoded at assembly, so use a fast, near-lossless, 2-thread encode."""
+    """Intermediate scene renders are re-encoded at assembly, so use a fast, near-lossless encode:
+    the Intel GPU at a low qp, else 2-thread x264."""
+    if not os.environ.get("PRISM_VCODEC") and vaapi_ok():
+        return [*VAAPI[:-1], "14"]
     if not os.environ.get("PRISM_VCODEC") and ff_has("encoders", "libx264"):
         return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-threads", "2", "-pix_fmt", "yuv420p"]
     return venc()
@@ -198,12 +203,44 @@ def dims(fmt=None, size=None, draft=False):
 def digest(*parts):
     h = hashlib.sha256()
     for p in parts:
-        if isinstance(p, Path):
-            h.update(p.read_bytes() if p.is_file() else str(p).encode())
+        if isinstance(p, Path) and p.is_file():
+            st = p.stat()
+            if st.st_size > 32 << 20:   # big media: name, size and mtime, not a full read
+                h.update(f"{p}|{st.st_size}|{st.st_mtime_ns}".encode())
+            else:
+                with open(p, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+        elif isinstance(p, Path):
+            h.update(str(p).encode())
         else:
             h.update(json.dumps(p, sort_keys=True, default=str).encode())
         h.update(b"\0")
     return h.hexdigest()[:12]
+
+
+ASSET_EXT = {".js", ".mjs", ".css", ".json", ".glb", ".gltf", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".woff2",
+             ".ttf", ".wav", ".mp3"}
+
+
+def assets(html, skip=None, limit=2000):
+    """Size and mtime of the files an HTML scene may load from its folder, for its cache key.
+    Skips .prism caches and the storyboard; stops after `limit` files so a huge folder stays cheap."""
+    out, seen = [], 0
+    for d, dirs, files in os.walk(html.parent):
+        dirs[:] = sorted(x for x in dirs if x not in (".prism", ".git"))
+        for f in sorted(files):
+            seen += 1
+            if seen > limit:
+                return out
+            p = Path(d) / f
+            if p.suffix.lower() in ASSET_EXT and p != skip:
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                out.append((str(p.relative_to(html.parent)), st.st_size, st.st_mtime_ns))
+    return out
 
 
 def final_path(name, draft=False):
@@ -330,7 +367,7 @@ class Chrome:
         self.proc = subprocess.Popen(
             [find_chrome(), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.dir}",
              "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--mute-audio", *gpu,
-             "--disable-background-timer-throttling",
+             "--disable-background-timer-throttling", "--disable-gpu-vsync", "--disable-frame-rate-limit",
              "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
              f"--window-size={max(w, 800)},{max(h, 600)}", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, preexec_fn=lowprio)
@@ -411,11 +448,12 @@ def render_html(scene, out, w, h, fps, duration=None, at_least=0.0):
         die(f"no such scene: {scene}", 2)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(scene.parent)))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    chrome = Chrome(w, h)
+    chrome = shared_chrome(w, h)
     part = Path(out).with_name(Path(out).stem + ".part.mp4")
+    ok = False
     try:
-        for domain in ("Runtime", "Log", "Page"):
-            chrome.call(f"{domain}.enable")
+        chrome.errors = []
+        chrome.eval("window.prism = undefined")   # so the wait below can't see the previous scene's page
         chrome.call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
         q = urllib.parse.urlencode({"w": w, "h": h, "fps": fps})
         chrome.call("Page.navigate", url=f"http://127.0.0.1:{srv.server_port}/{urllib.parse.quote(scene.name)}?{q}")
@@ -443,7 +481,7 @@ def render_html(scene, out, w, h, fps, duration=None, at_least=0.0):
             if i % 300 == 299:
                 cool_down()
             chrome.eval(f"Promise.resolve(window.prism.render({i / fps!r})).then(() => new Promise(r => "
-                        f"requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))")
+                        f"requestAnimationFrame(() => r(true))))")
             png = base64.b64decode(chrome.call("Page.captureScreenshot", **shot)["data"])
             try:
                 enc.stdin.write(png)
@@ -458,11 +496,40 @@ def render_html(scene, out, w, h, fps, duration=None, at_least=0.0):
         if chrome.errors:
             warn(f"{scene.name} logged errors while rendering{chrome.page_errors()}")
         part.replace(out)
+        ok = True
         return dur
     finally:
-        chrome.close()
+        if not ok:
+            close_chrome()
         srv.shutdown()
+        srv.server_close()
         part.unlink(missing_ok=True)
+
+
+_chrome = None
+
+
+def shared_chrome(w, h):
+    """One Chrome for the whole build (starting it costs ~1 s a scene); a new one if the size changed or it died."""
+    global _chrome
+    if _chrome and (_chrome.size != (w, h) or _chrome.proc.poll() is not None):
+        close_chrome()
+    if not _chrome:
+        _chrome = Chrome(w, h)
+        _chrome.size = (w, h)
+        for domain in ("Runtime", "Log", "Page"):
+            _chrome.call(f"{domain}.enable")
+    return _chrome
+
+
+def close_chrome():
+    global _chrome
+    if _chrome:
+        _chrome, c = None, _chrome
+        c.close()
+
+
+atexit.register(close_chrome)
 
 
 # ---------------------------------------------------------------- voice, stills
@@ -491,6 +558,15 @@ def tts(text, out, voice="af_heart", speed=1.0, pitch=0.0):
     audio("voice", text, "-o", out, "--voice", voice, "--speed", speed, "--pitch", pitch)
 
 
+def wav_len(path):
+    """Seconds in a WAV file, read from its header (no ffprobe)."""
+    try:
+        with wave.open(str(path)) as w:
+            return w.getnframes() / w.getframerate()
+    except (wave.Error, EOFError):
+        return probe(path)["duration"]
+
+
 def still_clip(image, out, w, h, fps, dur, zoom=True):
     n = max(1, round(dur * fps))
     if zoom:
@@ -505,9 +581,9 @@ def still_clip(image, out, w, h, fps, dur, zoom=True):
 
 # ---------------------------------------------------------------- assembly
 
-def normalize(src, out, w, h, fps, dur, voice=None, keep=1.0):
+def normalize(src, out, w, h, fps, dur, voice=None, keep=1.0, info=None):
     """One scene -> exact WxH, fps, duration, stereo 48 kHz audio (scene sound + voice)."""
-    info = probe(src)
+    info = info or probe(src)
     if not info["width"]:
         die(f"{src} has no video stream")
     fc = [f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps},"
@@ -522,27 +598,50 @@ def normalize(src, out, w, h, fps, dur, voice=None, keep=1.0):
     else:
         fc.append("[a0]anull[am]")
     fc.append(f"[am]apad,atrim=duration={dur:.3f},asetpts=PTS-STARTPTS[a]")
-    ff("-i", src, *(["-i", voice] if voice else []), "-filter_complex", ";".join(fc), "-map", "[v]", "-map", "[a]",
-       "-t", f"{dur:.3f}", *venc(), *AENC, out)
+    # a render already at this size, rate and length keeps its video as is; the rest is re-encoded once, near-lossless
+    same = ((info["width"], info["height"]) == (w, h) and abs(info["fps"] - fps) < 1e-3
+            and info["frames"] == round(dur * fps))
+    vmap, vargs = ("0:v", ["-c:v", "copy"]) if same else ("[v]", scene_enc())
+    ff("-i", src, *(["-i", voice] if voice else []), "-filter_complex", ";".join(fc[same:]), "-map", vmap,
+       "-map", "[a]", "-t", f"{dur:.3f}", *vargs, *AENC, out)
 
 
-def join(parts, durs, kinds, out, T):
-    if len(parts) == 1:
+def assemble(parts, durs, kinds, T, out, work, ass=None, music=None, music_volume=0.15):
+    """Join the scenes, burn the captions and mix the music in one encode. Crossfade of T into each scene,
+    a hard cut where its transition is "none"; music loops, ducks under the voice and fades out."""
+    inputs = [x for p in parts for x in ("-i", Path(p).resolve())]
+    fc, v, a, end = [], "[0:v]", "[0:a]", durs[0]
+    for i in range(1, len(parts)):
+        t = fade_len(kinds[i], T)
+        if t:
+            fc.append(f"{v}[{i}:v]xfade=transition={kinds[i]}:duration={t:.3f}:offset={end - t:.3f}[v{i}]")
+            fc.append(f"{a}[{i}:a]acrossfade=d={t:.3f}[a{i}]")
+        else:
+            fc.append(f"{v}{a}[{i}:v][{i}:a]concat=n=2:v=1:a=1[v{i}][a{i}]")
+        v, a, end = f"[v{i}]", f"[a{i}]", end + durs[i] - t
+    if not fc and not ass and not music:
         shutil.copyfile(parts[0], out)
         return
-    inputs = [x for p in parts for x in ("-i", p)]
-    if T <= 0:
-        fc = "".join(f"[{i}:v][{i}:a]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=1:a=1[v][a]"
-        v, a = "[v]", "[a]"
-    else:
-        fc, v, a, off = [], "[0:v]", "[0:a]", 0.0
-        for i in range(1, len(parts)):
-            off += durs[i - 1] - T
-            fc.append(f"{v}[{i}:v]xfade=transition={kinds[i]}:duration={T:.3f}:offset={off:.3f}[v{i}]")
-            fc.append(f"{a}[{i}:a]acrossfade=d={T:.3f}[a{i}]")
-            v, a = f"[v{i}]", f"[a{i}]"
-        fc = ";".join(fc)
-    ff(*inputs, "-filter_complex", fc, "-map", v, "-map", a, *venc(), *AENC, out)
+    if ass:
+        fc.append(f"{v}subtitles={ass.name}[vs]")
+        v = "[vs]"
+    if music:
+        inputs += ["-stream_loop", "-1", "-i", Path(music).resolve()]
+        fc.append(f"[{len(parts)}:a]aresample=48000,aformat=channel_layouts=stereo,volume={music_volume},"
+                  f"afade=t=out:st={max(0.0, end - 1.5):.3f}:d=1.5[m]")
+        fc.append(f"{a}asplit=2[am0][sc]")
+        fc.append("[m][sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[md]")
+        fc.append("[am0][md]amix=inputs=2:duration=first:normalize=0[am]")
+        a = "[am]"
+    # a single scene without captions keeps its video stream as is
+    vargs = ["-c:v", "copy"] if v == "[0:v]" else venc()
+    ff(*inputs, "-filter_complex", ";".join(fc), "-map", v.strip("[]") if v == "[0:v]" else v,
+       "-map", a.strip("[]") if a == "[0:a]" else a, *vargs, *AENC, "-t", f"{end:.3f}", Path(out).resolve(), cwd=work)
+
+
+def fade_len(kind, T):
+    """Length of the crossfade into a scene: T, or 0 (a hard cut) for "none"."""
+    return T if T > 0 and kind != "none" else 0.0
 
 
 def chunk_words(text, size):
@@ -558,12 +657,11 @@ def chunk_words(text, size):
 
 
 def ts(t, srt=False):
-    t = max(0.0, t)
-    hh, rem = divmod(t, 3600)
-    mm, ss = divmod(rem, 60)
-    if srt:
-        return f"{int(hh):02d}:{int(mm):02d}:{int(ss):02d},{int(round((ss % 1) * 1000)) % 1000:03d}"
-    return f"{int(hh)}:{int(mm):02d}:{ss:05.2f}"
+    unit = 1000 if srt else 100   # SRT counts ms, ASS centiseconds; round once, then carry
+    s, frac = divmod(round(max(0.0, t) * unit), unit)
+    mm, ss = divmod(s, 60)
+    hh, mm = divmod(mm, 60)
+    return f"{hh:02d}:{mm:02d}:{ss:02d},{frac:03d}" if srt else f"{hh}:{mm:02d}:{ss:02d}.{frac:02d}"
 
 
 def word_chunks(words, size):
@@ -588,15 +686,17 @@ def captions(cues, w, h, ass_path, srt_path, font="Sans", vertical=False):
     hi = r"{\c&H00E0FF&}"   # active word in #FFE000
     for start, span, text, words in cues:
         if words:
-            for chunk in word_chunks(words, 3 if vertical else 6):
+            chunks = word_chunks(words, 3 if vertical else 6)
+            for n, chunk in enumerate(chunks):
                 clean = [c["w"].replace("{", "(").replace("}", ")").replace("\\", "/") for c in chunk]
+                nxt = chunks[n + 1][0]["s"] if n + 1 < len(chunks) else float("inf")
                 for j, c in enumerate(chunk):
-                    end = chunk[j + 1]["s"] if j + 1 < len(chunk) else c["e"] + 0.15
+                    end = chunk[j + 1]["s"] if j + 1 < len(chunk) else min(c["e"] + 0.15, nxt)
                     line = " ".join(hi + x + r"{\c&HFFFFFF&}" if k == j else x for k, x in enumerate(clean))
                     events.append(f"Dialogue: 0,{ts(start + c['s'])},{ts(start + end)},Default,,0,0,0,,"
                                   f"{pop if j == 0 else ''}{line}")
                 srt.append(f"{len(srt) + 1}\n{ts(start + chunk[0]['s'], True)} --> "
-                           f"{ts(start + chunk[-1]['e'] + 0.15, True)}\n{' '.join(clean)}\n")
+                           f"{ts(start + min(chunk[-1]['e'] + 0.15, nxt), True)}\n{' '.join(clean)}\n")
             continue
         parts = chunk_words(text, 3 if vertical else 7)
         total = sum(len(p) + 4 for p in parts) or 1
@@ -620,28 +720,6 @@ def captions(cues, w, h, ass_path, srt_path, font="Sans", vertical=False):
     srt_path.write_text("\n".join(srt))
 
 
-def finish(joined, out, work, ass=None, music=None, music_volume=0.15):
-    total = probe(joined)["duration"]
-    if not ass and not music:
-        shutil.copyfile(joined, out)
-        return
-    args, fc, vmap, amap = ["-i", joined.resolve()], [], "0:v", "0:a"
-    if ass:
-        fc.append(f"[0:v]subtitles={ass.name}[v]")
-        vmap = "[v]"
-    if music:
-        args += ["-stream_loop", "-1", "-i", Path(music).resolve()]
-        fc.append(f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume={music_volume},"
-                  f"afade=t=out:st={max(0.0, total - 1.5):.3f}:d=1.5[m]")
-        fc.append("[0:a]asplit=2[a][sc]")
-        fc.append("[m][sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[md]")
-        fc.append("[a][md]amix=inputs=2:duration=first:normalize=0[am]")
-        amap = "[am]"
-    vcodec_args = venc() if ass else ["-c:v", "copy"]
-    ff(*args, "-filter_complex", ";".join(fc), "-map", vmap, "-map", amap, *vcodec_args, *AENC,
-       "-t", f"{total:.3f}", Path(out).resolve(), cwd=work)
-
-
 # ---------------------------------------------------------------- review
 
 def review(video, frames=12):
@@ -662,16 +740,22 @@ def review(video, frames=12):
     label = (",drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=18:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=4"
              if ff_has("filters", "drawtext") else "")
     tile = f",tile={cols}x{rows}:padding=4:color=gray"
-    p = subprocess.run([need("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-i", str(video), "-vf",
-                        base + label + tile, "-frames:v", "1", str(sheet)], capture_output=True)
-    if p.returncode and label:
-        ff("-i", video, "-vf", base + tile, "-frames:v", "1", sheet)
-    elif p.returncode:
-        die(f"ffmpeg failed ({p.returncode}): {p.stderr.decode('utf-8', 'replace').strip()}")
-    cmd = [need("ffmpeg"), "-hide_banner", "-nostats", "-i", str(video), "-vf", "blackdetect=d=0.4:pix_th=0.08"]
-    if info["audio"]:
-        cmd += ["-af", "volumedetect"]
-    err = subprocess.run(cmd + ["-f", "null", "-"], capture_output=True, text=True).stderr
+
+    def scan(label):
+        """One decode: the contact sheet, black frames and loudness together."""
+        fc = f"[0:v]split=2[s][d];[s]{base}{label}{tile}[sheet];[d]blackdetect=d=0.4:pix_th=0.08[bd]"
+        maps = ["-map", "[sheet]", "-frames:v", "1", str(sheet), "-map", "[bd]"]
+        if info["audio"]:
+            fc += ";[0:a]volumedetect[ad]"
+            maps += ["-map", "[ad]"]
+        return subprocess.run([need("ffmpeg"), "-hide_banner", "-nostats", "-y", "-i", str(video), "-filter_complex", fc,
+                               *maps, "-f", "null", "-"], capture_output=True, text=True, errors="replace")
+    p = scan(label)
+    if p.returncode and label:   # drawtext without a usable font: a sheet without timestamps
+        p = scan("")
+    if p.returncode:
+        die(f"ffmpeg failed ({p.returncode}): {p.stderr.strip()[-2000:]}")
+    err = p.stderr
     blacks = re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", err)
     mean = re.search(r"mean_volume: (-?[\d.]+|-inf) dB", err)
     peak = re.search(r"max_volume: (-?[\d.]+|-inf) dB", err)
@@ -709,7 +793,7 @@ def cmd_render(a):
 def cmd_voice(a):
     out = unique(Path(a.out))
     tts(a.text, out, a.voice, a.speed, a.pitch)
-    print(f"{out.resolve()}  ({probe(out)['duration']:.2f}s)")
+    print(f"{out.resolve()}  ({wav_len(out):.2f}s)")
 
 
 def cmd_music(a):
@@ -717,7 +801,7 @@ def cmd_music(a):
         die(f"unknown mood {a.mood!r}. Moods: {', '.join(MOODS)}", 2)
     out = unique(Path(a.out))
     audio("music", "-o", out, "--mood", a.mood, "--duration", a.duration, "--seed", a.seed)
-    print(f"{out.resolve()}  ({probe(out)['duration']:.2f}s)")
+    print(f"{out.resolve()}  ({wav_len(out):.2f}s)")
 
 
 def scene_kind(s, i):
@@ -774,18 +858,20 @@ def cmd_build(a):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import render3d
         render3d.ready_or_die(die)
-    for s in scenes:
-        if s.get("transition", "fade") not in TRANSITIONS + ["none"]:
-            die(f"unknown transition '{s['transition']}'. Use one of: {', '.join(TRANSITIONS)}", 2)
+    default_tr = sb.get("transition", "fade")
+    for t in [default_tr] + [s.get("transition", default_tr) for s in scenes]:
+        if t not in TRANSITIONS + ["none"]:
+            die(f"unknown transition '{t}'. Use one of: {', '.join(TRANSITIONS)}, none", 2)
     voice_cfg = sb.get("voice", {})
     want_voice = any(s.get("say") for s in scenes) and voice_cfg is not False
     if want_voice and not voice_ready():
         warn(f"scenes have 'say' text but the local voice is not set up (run bash {AUDIO.with_name('setup.sh')}): "
              "building without voiceover")
         want_voice = False
-    voice_cfg = voice_cfg if isinstance(voice_cfg, dict) else {}
-    # a cast entry is a voice name ("af_bella") or settings ({"name": ..., "speed": ..., "pitch": ...})
-    cast = {k: v if isinstance(v, dict) else {"name": v} for k, v in sb.get("cast", {}).items()}
+    # a voice (storyboard, cast entry or scene) is a name ("af_bella") or settings ({"name": ..., "speed": ...})
+    as_cfg = lambda v: v if isinstance(v, dict) else {"name": v} if isinstance(v, str) else {}  # noqa: E731
+    voice_cfg = as_cfg(voice_cfg)
+    cast = {k: as_cfg(v) for k, v in sb.get("cast", {}).items()}
     for i, s in enumerate(scenes):
         if s.get("speaker") and s["speaker"] not in cast:
             die(f"scene {i + 1}: speaker {s['speaker']!r} is not in cast ({', '.join(cast) or 'empty'})", 2)
@@ -801,30 +887,43 @@ def cmd_build(a):
     T = float(sb.get("transition_duration", 0.5))
     parts, durs, trans, cues = [], [], [], []
 
-    def voice_line(s):
-        """Voice file and its length for a scene's `say` line (cached), or (None, 0).
+    def voice_file(s):
+        """Cached voice file for a scene's `say` line and its settings, or (None, None).
         Voice = storyboard `voice`, then the scene speaker's entry in `cast`, then the scene's own `voice`."""
         if not (want_voice and s.get("say")):
-            return None, 0.0
-        cfg = {**voice_cfg, **cast.get(s.get("speaker"), {}), **(s["voice"] if isinstance(s.get("voice"), dict) else {})}
-        vk = digest(s["say"], cfg)
-        voice = work / f"voice-{vk}.wav"
-        if not voice.exists():
-            tmp = work / f"voice-{vk}.part.wav"
-            tts(s["say"], tmp, cfg.get("name", "af_heart"), cfg.get("speed", 1.0), cfg.get("pitch", 0))
+            return None, None
+        cfg = {**voice_cfg, **cast.get(s.get("speaker"), {}), **as_cfg(s.get("voice"))}
+        return work / f"voice-{digest(s['say'], cfg)}.wav", cfg
+
+    # every new voice line in one call, so the voice model loads once
+    todo = {}
+    for s in scenes:
+        voice, cfg = voice_file(s)
+        if voice and not voice.exists():
+            todo[voice] = {"text": s["say"], "out": str(voice.with_name(voice.stem + ".part.wav")),
+                           "voice": cfg.get("name", "af_heart"), "speed": cfg.get("speed", 1.0), "pitch": cfg.get("pitch", 0)}
+    if todo:
+        note(f"voice: {len(todo)} line(s)")
+        jobs = work / "voices.json"
+        jobs.write_text(json.dumps(list(todo.values())))
+        audio("voices", jobs)
+        for voice, j in todo.items():
+            tmp = Path(j["out"])
             if tmp.with_suffix(".words.json").exists():
                 tmp.with_suffix(".words.json").replace(voice.with_suffix(".words.json"))
             tmp.replace(voice)
-        return voice, probe(voice)["duration"]
 
     for i, (s, kind) in enumerate(zip(scenes, kinds)):
         note(f"scene {i + 1}/{len(scenes)}: {kind}")
-        voice, vdur = voice_line(s)
-        need_d = vdur + 0.4 if voice else 0.0
+        voice = voice_file(s)[0]
+        vdur = wav_len(voice) if voice else 0.0
+        # the crossfade into the next scene overlaps this one's end: keep the voice clear of it
+        tail = fade_len(scenes[i + 1].get("transition", default_tr), T) if i + 1 < len(scenes) else 0.0
+        need_d = vdur + 0.4 + tail if voice else 0.0
         want = s.get("duration")
         if kind == "html":
             d = max(want, need_d) if want else None
-            raw = work / f"html-{digest(root / s['html'], d, need_d, w, h, fps)}.mp4"
+            raw = work / f"html-{digest(root / s['html'], assets(root / s['html'], sb_path), d, need_d, w, h, fps)}.mp4"
             if not raw.exists():
                 render_html(root / s["html"], raw, w, h, fps, d, need_d)
         elif kind == "video":
@@ -840,25 +939,23 @@ def cmd_build(a):
             raw = work / f"image-{digest(root / s['image'], d, w, h, fps, s.get('zoom', True))}.mp4"
             if not raw.exists():
                 still_clip(root / s["image"], raw, w, h, fps, d, s.get("zoom", True))
-        dur = max(want or probe(raw)["duration"], need_d)
+        info = None if want or kind in ("3d", "image") else probe(raw)   # 3d and image lengths are known: d
+        dur = max(want or (info["duration"] if info else d), need_d)
         keep = float(s.get("audio_volume", 0.25 if voice else 1.0))
         norm = work / f"scene-{i:02d}-{digest(raw, dur, w, h, fps, voice and voice.name, keep)}.mp4"
         if not norm.exists():
-            normalize(raw, norm, w, h, fps, dur, voice, keep)
+            normalize(raw, norm, w, h, fps, dur, voice, keep, info)
         parts.append(norm)
         durs.append(dur)
-        trans.append(s.get("transition", "fade"))
+        trans.append(s.get("transition", default_tr))
         if s.get("say") and (sb.get("captions", True)):
             wf = voice.with_suffix(".words.json") if voice else None
             cues.append([i, vdur or dur, s["say"], json.loads(wf.read_text()) if wf and wf.exists() else None])
-    if any(t == "none" for t in trans[1:]):
-        T = 0.0
     T = min(T, min(durs) / 2)
     starts = [0.0]
-    for d in durs[:-1]:
-        starts.append(starts[-1] + d - T)
-    joined = work / "joined.mp4"
-    join(parts, durs, trans, joined, T)
+    for i in range(1, len(durs)):
+        starts.append(starts[-1] + durs[i - 1] - fade_len(trans[i], T))
+    total = starts[-1] + durs[-1]
     ass = None
     if cues:
         ass = work / "captions.ass"
@@ -869,7 +966,6 @@ def cmd_build(a):
             ass = None
     music = root / sb["music"] if sb.get("music") else None
     if music and not music.is_file() and sb["music"] in MOODS:
-        total = probe(joined)["duration"]
         seed = int(sb.get("music_seed", 1))
         music = work / f"music-{digest(sb['music'], seed, round(total, 2))}.wav"
         if not music.exists():
@@ -879,7 +975,7 @@ def cmd_build(a):
     if music and not music.is_file():
         die(f"missing file: {music} (or use a mood: {', '.join(MOODS)})", 2)
     tmp_out = out.with_name(out.stem + ".part.mp4")
-    finish(joined, tmp_out, work, ass, music, float(sb.get("music_volume", 0.15)))
+    assemble(parts, durs, trans, T, tmp_out, work, ass, music, float(sb.get("music_volume", 0.15)))
     tmp_out.replace(out)
     print(out.resolve())
     if not a.no_review:

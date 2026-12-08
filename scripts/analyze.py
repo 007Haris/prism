@@ -67,7 +67,8 @@ def transcript(video, model="base", lang=None):
         return json.loads(cache.read_text())
     from faster_whisper import WhisperModel
     P.note(f"transcribing {video.name} with Whisper {model} on {threads()} CPU threads")
-    m = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads())
+    m = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads(),
+                     download_root=str(P.PRISM_HOME / "whisper"))
     pcm = subprocess.run([P.need("ffmpeg"), "-v", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
                           "-f", "f32le", "-"], capture_output=True).stdout   # ffmpeg decodes: no PyAV version issues
     if not pcm:
@@ -93,6 +94,7 @@ def cmd_transcribe(a):
 # ---------------------------------------------------------------- analyze
 
 def shots(video, thr):
+    """Cut times, and the 4 fps thumbnails used to find them (reused for colour and motion)."""
     log = run("-i", video, "-an", "-vf", f"scale=160:-2,select='gt(scene,{thr})',showinfo", "-f", "null", "-")
     cuts = [float(x) for x in re.findall(r"pts_time:([\d.]+)", log)]
     # crossfades and dissolves are too gradual for `scene`: compare frames 0.5 s apart at 4 fps
@@ -109,19 +111,16 @@ def shots(video, thr):
     for c in sorted(cuts):                       # flashes: two cuts closer than 0.4 s are one
         if not merged or c - merged[-1] >= 0.4:
             merged.append(c)
-    return merged
+    return merged, px
 
 
 def loudness(video):
-    log = run("-i", video, "-vn", "-af", "ebur128=peak=true", "-f", "null", "-")
+    """Loudness and pauses (silences >= 0.7 s) in one audio pass."""
+    log = run("-i", video, "-vn", "-af", "ebur128=peak=true,silencedetect=noise=-32dB:d=0.7", "-f", "null", "-")
     tail = log[log.rfind("Summary:"):]
     g = lambda k: float(m.group(1)) if (m := re.search(k + r":\s+(-?[\d.]+)", tail)) else None  # noqa: E731
-    return {"integrated_lufs": g("I"), "lra_lu": g("LRA"), "true_peak_dbfs": g("Peak")}
-
-
-def silences(video):
-    log = run("-i", video, "-vn", "-af", "silencedetect=noise=-32dB:d=0.7", "-f", "null", "-")
-    return [float(x) for x in re.findall(r"silence_duration: ([\d.]+)", log)]
+    return ({"integrated_lufs": g("I"), "lra_lu": g("LRA"), "true_peak_dbfs": g("Peak")},
+            [float(x) for x in re.findall(r"silence_duration: ([\d.]+)", log)])
 
 
 def frames_rgb(video, fps, w=48, h=27):
@@ -150,10 +149,10 @@ def cmd_analyze(a):
     dur = info["duration"] or P.die("video has no duration")
     out = Path(a.out_dir or video.parent)
     out.mkdir(parents=True, exist_ok=True)
-    cuts = shots(video, a.threshold)
+    cuts, px = shots(video, a.threshold)
     bounds = [0.0] + cuts + [dur]
     lens = np.diff(bounds)
-    px = frames_rgb(video, min(2.0, 120 / dur))
+    px = px[::max(1, round(4 / min(2.0, 120 / dur)))]   # the 4 fps thumbnails at <= 2 fps, ~120 frames at most
     luma = (px @ np.array([0.2126, 0.7152, 0.0722], np.float32))
     sat = px.max(-1) - px.min(-1)
     motion = float(np.abs(np.diff(luma, axis=0)).mean()) if len(luma) > 1 else 0.0
@@ -166,8 +165,7 @@ def cmd_analyze(a):
                       "saturation": round(float(sat.mean()), 2), "palette": palette(px)},
            "motion": round(motion, 3)}
     if info["audio"]:
-        rep["loudness"] = loudness(video)
-        sil = silences(video)
+        rep["loudness"], sil = loudness(video)
         rep["silence"] = {"pauses": len(sil), "total_s": round(sum(sil), 1)}
     if info["audio"] and not a.no_transcript:
         t = transcript(video, a.model)

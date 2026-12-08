@@ -4,6 +4,7 @@
 Runs in Prism's private Python env (scripts/setup.sh), because it needs numpy and kokoro-onnx.
 
   voice  text -> WAV with a Kokoro voice
+  voices JOBS.json -> many WAVs, one model load: [{"text", "out", "voice", "speed", "pitch"}, ...]
   music  mood -> WAV music bed (calm, upbeat, tense, dreamy, epic, sad, mystery), seeded: same seed, same track
 """
 import argparse
@@ -72,18 +73,54 @@ def voice_style(k, spec):
     return style, LANGS.get(parts[0][0][0], "en-us")
 
 
+_kokoro = None
+
+
+def kokoro():
+    """Kokoro, loaded once per process, on PRISM_TTS_THREADS CPU threads (default 2: keeps the laptop cool)."""
+    global _kokoro
+    if _kokoro is None:
+        for f in (MODEL, VOICES):
+            if not f.is_file():
+                die(f"missing {f}: run scripts/setup.sh")
+        import onnxruntime as rt
+        from kokoro_onnx import Kokoro
+        so = rt.SessionOptions()
+        so.intra_op_num_threads = int(os.environ.get("PRISM_TTS_THREADS") or 2)
+        so.inter_op_num_threads = 1
+        _kokoro = Kokoro.from_session(rt.InferenceSession(str(MODEL), so, providers=["CPUExecutionProvider"]),
+                                      str(VOICES))
+    return _kokoro
+
+
+def check_voice(speed, pitch):
+    if not -6 <= pitch <= 6:
+        die("--pitch must be between -6 and 6 semitones")
+    if not 0.5 <= speed <= 2.0:
+        die("--speed must be between 0.5 and 2.0")
+
+
 def cmd_voice(a):
-    for f in (MODEL, VOICES):
-        if not f.is_file():
-            die(f"missing {f}: run scripts/setup.sh")
-    from kokoro_onnx import Kokoro
-    k = Kokoro(str(MODEL), str(VOICES))
-    style, lang = voice_style(k, a.voice)
+    speak(a.text, a.out, a.voice, a.speed, a.pitch)
+
+
+def cmd_voices(a):
+    jobs = json.loads(Path(a.jobs).read_text())
+    for j in jobs:
+        check_voice(float(j.get("speed", 1.0)), float(j.get("pitch", 0.0)))
+    for j in jobs:
+        speak(j["text"], j["out"], j.get("voice", "af_heart"), float(j.get("speed", 1.0)), float(j.get("pitch", 0.0)))
+
+
+def speak(text, out, voice="af_heart", speed=1.0, pitch=0.0):
+    """text -> WAV at `out`, plus `out`.words.json with each word's start and end."""
+    k = kokoro()
+    style, lang = voice_style(k, voice)
     # pitch by resampling; ask Kokoro for the inverse speed so the pace stays as asked
-    ratio = 2 ** (a.pitch / 12)
-    speed = min(2.0, max(0.5, a.speed / ratio))
+    ratio = 2 ** (pitch / 12)
+    speed = min(2.0, max(0.5, speed / ratio))
     # one sentence at a time: keeps each chunk under Kokoro's token limit and gives natural pauses
-    sentences = [s for s in re.split(r"(?<=[.!?…])\s+", a.text.strip()) if s.strip()] or [a.text]
+    sentences = [s for s in re.split(r"(?<=[.!?…])\s+", text.strip()) if s.strip()] or [text]
     parts, sr, words, t = [], 24000, [], 0.0
     gap = int(0.18 * 24000)
     for s in sentences:
@@ -103,9 +140,9 @@ def cmd_voice(a):
         parts += [x, np.zeros(gap, np.float32)]
     x = np.concatenate(parts[:-1])
     peak = np.abs(x).max()
-    write_wav(a.out, x * (0.89 / peak) if peak > 0 else x, sr)  # peak at -1 dBFS
-    Path(a.out).with_suffix(".words.json").write_text(json.dumps(words))
-    print(f"{a.out}  {len(x) / sr:.2f}s  {a.voice}")
+    write_wav(out, x * (0.89 / peak) if peak > 0 else x, sr)  # peak at -1 dBFS
+    Path(out).with_suffix(".words.json").write_text(json.dumps(words))
+    print(f"{out}  {len(x) / sr:.2f}s  {voice}")
 
 
 # ---------------------------------------------------------------- music
@@ -244,19 +281,19 @@ def main():
     v.add_argument("--voice", default="af_heart")
     v.add_argument("--speed", type=float, default=1.0)
     v.add_argument("--pitch", type=float, default=0.0, help="semitones, -6 to 6")
+    vs = sub.add_parser("voices")
+    vs.add_argument("jobs", help="JSON list of {text, out, voice, speed, pitch}")
     mu = sub.add_parser("music")
     mu.add_argument("-o", "--out", required=True)
     mu.add_argument("--mood", default="calm")
     mu.add_argument("--duration", type=float, required=True)
     mu.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
-    if a.cmd == "voice" and not -6 <= a.pitch <= 6:
-        die("--pitch must be between -6 and 6 semitones")
-    if a.cmd == "voice" and not 0.5 <= a.speed <= 2.0:
-        die("--speed must be between 0.5 and 2.0")
+    if a.cmd == "voice":
+        check_voice(a.speed, a.pitch)
     if a.cmd == "music" and not 0 < a.duration <= 3600:
         die("--duration must be between 0 and 3600 seconds")
-    {"voice": cmd_voice, "music": cmd_music}[a.cmd](a)
+    {"voice": cmd_voice, "voices": cmd_voices, "music": cmd_music}[a.cmd](a)
 
 
 if __name__ == "__main__":
