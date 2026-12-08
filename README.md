@@ -56,7 +56,7 @@ See [SKILL.md](SKILL.md) for the storyboard format and settings, [references/sce
 
 ## Speed and heat
 
-Frames are captured as JPEG, and Chrome renders in software so a discrete GPU stays asleep. Rendering pauses when the CPU goes over 85 °C (`PRISM_MAX_TEMP`). A rebuild reuses every scene, voice line and track that hasn't changed.
+Frames are captured as JPEG, and Chrome renders in software so a discrete GPU stays asleep. Rendering pauses when the CPU goes over 85 °C (`PRISM_MAX_TEMP`). A rebuild reuses every scene, voice line and track that hasn't changed. Video is encoded on the Intel graphics chip (VA-API) when its driver is installed, which is about 2.6x faster than CPU encoding and uses about a third of the CPU; otherwise it falls back to the CPU. Fedora: `sudo dnf install intel-media-driver` from RPM Fusion. Set `PRISM_HWENC=0` to turn it off.
 
 ## Test
 

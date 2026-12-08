@@ -90,7 +90,8 @@ Read the highlight texts yourself. Pick clips that make sense alone and end on a
 | `PRISM_CHROME` | Chrome binary | auto-detected |
 | `PRISM_GPU` | `1` lets Chrome use the GPU | off (software) |
 | `PRISM_FRAMES` | `png` for lossless frames | `jpeg` |
-| `PRISM_VCODEC` | ffmpeg encoder args, e.g. `-c:v libx264 -crf 20` | libx264 |
+| `PRISM_VCODEC` | ffmpeg encoder args, e.g. `-c:v libopenh264 -b:v 12M` | Intel GPU (`h264_vaapi`) if it works, else libx264, libopenh264, mpeg4 |
+| `PRISM_HWENC` | `0` turns off Intel GPU encoding | on |
 | `PRISM_WHISPER` | Whisper model: `tiny` `base` `small` `medium` | `base` |
 | `PRISM_MAX_TEMP` | pause rendering above this CPU temperature (°C) | 85 |
 | `PRISM_FRAME_TIMEOUT` | seconds per frame | 120 |
