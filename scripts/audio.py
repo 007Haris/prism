@@ -4,9 +4,10 @@
 Runs in Prism's private Python env (scripts/setup.sh), because it needs numpy and kokoro-onnx.
 
   voice  text -> WAV with a Kokoro voice
-  music  mood -> WAV music bed (calm, upbeat, tense, dreamy), seeded: same seed, same track
+  music  mood -> WAV music bed (calm, upbeat, tense, dreamy, epic, sad, mystery), seeded: same seed, same track
 """
 import argparse
+import json
 import os
 import re
 import sys
@@ -51,24 +52,59 @@ def trim(x, sr, floor=0.01):
     return x[max(0, loud[0] - pad):loud[-1] + pad]
 
 
+def voice_style(k, spec):
+    """'af_heart' or a weighted blend 'af_bella:0.6+af_nicole:0.4' -> (style, lang)."""
+    parts = []
+    for item in spec.split("+"):
+        name, _, w = item.strip().partition(":")
+        if name not in k.get_voices():
+            die(f"unknown voice {name!r}. Voices: {', '.join(sorted(k.get_voices()))}")
+        try:
+            parts.append((name, float(w) if w else 1.0))
+        except ValueError:
+            die(f"bad weight in {item!r}: use name:0.5")
+    total = sum(w for _, w in parts)
+    if total <= 0:
+        die("voice weights must add up to more than 0")
+    if len(parts) == 1:
+        return parts[0][0], LANGS.get(parts[0][0][0], "en-us")
+    style = sum(k.get_voice_style(n) * (w / total) for n, w in parts).astype(np.float32)
+    return style, LANGS.get(parts[0][0][0], "en-us")
+
+
 def cmd_voice(a):
     for f in (MODEL, VOICES):
         if not f.is_file():
             die(f"missing {f}: run scripts/setup.sh")
     from kokoro_onnx import Kokoro
     k = Kokoro(str(MODEL), str(VOICES))
-    if a.voice not in k.get_voices():
-        die(f"unknown voice {a.voice!r}. Voices: {', '.join(sorted(k.get_voices()))}")
-    lang = LANGS.get(a.voice[0], "en-us")
+    style, lang = voice_style(k, a.voice)
+    # pitch by resampling; ask Kokoro for the inverse speed so the pace stays as asked
+    ratio = 2 ** (a.pitch / 12)
+    speed = min(2.0, max(0.5, a.speed / ratio))
     # one sentence at a time: keeps each chunk under Kokoro's token limit and gives natural pauses
     sentences = [s for s in re.split(r"(?<=[.!?…])\s+", a.text.strip()) if s.strip()] or [a.text]
-    parts, sr = [], 24000
+    parts, sr, words, t = [], 24000, [], 0.0
+    gap = int(0.18 * 24000)
     for s in sentences:
-        samples, sr = k.create(s, voice=a.voice, speed=a.speed, lang=lang)
-        parts += [trim(np.asarray(samples, dtype=np.float32), sr), np.zeros(int(0.18 * sr), np.float32)]
+        samples, sr = k.create(s, voice=style, speed=speed, lang=lang)
+        x = trim(np.asarray(samples, dtype=np.float32), sr)
+        if ratio != 1:
+            x = np.interp(np.arange(0, len(x) - 1, ratio), np.arange(len(x)), x).astype(np.float32)
+        # shortcut: word times are spread by letter count inside each sentence (Kokoro gives no word timings)
+        ws = s.split()
+        weights = [len(w) + 2 for w in ws]
+        dur, start = len(x) / sr, t
+        for w, n in zip(ws, weights):
+            end = start + dur * n / sum(weights)
+            words.append({"w": w, "s": round(start, 3), "e": round(end, 3)})
+            start = end
+        t += dur + gap / sr
+        parts += [x, np.zeros(gap, np.float32)]
     x = np.concatenate(parts[:-1])
     peak = np.abs(x).max()
     write_wav(a.out, x * (0.89 / peak) if peak > 0 else x, sr)  # peak at -1 dBFS
+    Path(a.out).with_suffix(".words.json").write_text(json.dumps(words))
     print(f"{a.out}  {len(x) / sr:.2f}s  {a.voice}")
 
 
@@ -85,6 +121,9 @@ MOODS = {
     "upbeat": dict(bpm=112, prog=[(48, ADD9), (55, ADD9), (57, MIN7), (53, MAJ7)], arp=2, drums=True, pulse=False),
     "tense":  dict(bpm=96,  prog=[(45, MIN), (45, MIN), (41, MAJ7), (44, MIN)], arp=0, drums=False, pulse=True),
     "dreamy": dict(bpm=64,  prog=[(53, MAJ7), (52, MIN7), (50, MIN7), (55, SUS2)], arp=3, drums=False, pulse=False),
+    "epic":   dict(bpm=88,  prog=[(45, MIN), (41, ADD9), (48, ADD9), (43, SUS2)], arp=2, drums=True, pulse=True),
+    "sad":    dict(bpm=60,  prog=[(45, MIN7), (41, MAJ7), (48, ADD9), (52, MIN7)], arp=4, drums=False, pulse=False),
+    "mystery": dict(bpm=70, prog=[(50, MIN), (51, MAJ7), (50, MIN), (46, MAJ7)], arp=3, drums=False, pulse=True),
 }
 
 
@@ -204,12 +243,15 @@ def main():
     v.add_argument("-o", "--out", required=True)
     v.add_argument("--voice", default="af_heart")
     v.add_argument("--speed", type=float, default=1.0)
+    v.add_argument("--pitch", type=float, default=0.0, help="semitones, -6 to 6")
     mu = sub.add_parser("music")
     mu.add_argument("-o", "--out", required=True)
     mu.add_argument("--mood", default="calm")
     mu.add_argument("--duration", type=float, required=True)
     mu.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
+    if a.cmd == "voice" and not -6 <= a.pitch <= 6:
+        die("--pitch must be between -6 and 6 semitones")
     if a.cmd == "voice" and not 0.5 <= a.speed <= 2.0:
         die("--speed must be between 0.5 and 2.0")
     if a.cmd == "music" and not 0 < a.duration <= 3600:

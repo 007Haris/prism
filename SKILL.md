@@ -1,89 +1,96 @@
 ---
 name: prism
-description: Video making. Builds videos from code-drawn scenes (canvas, SVG, three.js, CSS) recorded frame by frame in headless Chrome, plus optional AI clips (OpenAI Sora, Google Veo), a local Kokoro voiceover and generated music (no API key), burned-in captions and transitions, joined with ffmpeg. It reviews every render and checks for problems. Use when the user asks to "make a video", "make a YouTube Short / TikTok / Reel", "animate this", "make an explainer / promo / intro video", "turn this into a video", "add a voiceover", "render this three.js scene to mp4" or "generate a video clip".
+description: Video making and editing with code only, no API keys. Builds videos from code-drawn scenes (canvas, SVG, three.js, CSS) recorded frame by frame in headless Chrome, with a local Kokoro voiceover (a voice per character), generated music by mood, word-timed captions and transitions. Also reverse-engineers a video's style, finds the best clips in a long video and cuts them to vertical with captions. Use when the user asks to "make a video", "make a YouTube Short / TikTok / Reel", "animate this", "make an explainer / promo / intro video", "add a voiceover", "render this three.js scene to mp4", "clip this video", "find the best moments", "make shorts from this video", "copy the style of this video" or "analyze this video".
 ---
 
 # Prism
 
-Prism makes videos you can repeat exactly. Every scene is an HTML page that draws frame `t` on request. Headless Chrome screenshots each frame, and ffmpeg encodes them. Rendering the same scene twice gives the same frames. AI clips, voice and music are optional extras.
+Prism makes videos from code. Every scene is an HTML page that draws frame `t` on request. Headless Chrome screenshots each frame and ffmpeg encodes them, so the same scene always gives the same frames. Voice, music, captions and transitions are added at build time. Nothing calls a paid API.
 
-Script: `scripts/prism.py` in this skill's folder (normally `~/.claude/skills/prism/scripts/prism.py`). It uses only the Python 3.8+ standard library, plus `ffmpeg` and Chrome or Chromium. Voice and music run locally through `scripts/audio.py` in a private env that `bash scripts/setup.sh` creates once (numpy + kokoro-onnx, ~340 MB model download, no account). Run `python3 <script> status` first: it shows which tools and keys are present and never prints the keys.
+Script: `scripts/prism.py` in this skill's folder (normally `~/.claude/skills/prism/scripts/prism.py`), written `<script>` below. It needs Python 3.8+, `ffmpeg` and Chrome or Chromium. Voice, music and the editing commands use a private env made once by `bash <skill>/scripts/setup.sh` (Kokoro voice, faster-whisper, yt-dlp; about 500 MB, no account). Run `python3 <script> status` first.
 
 ## 1. Pin the brief
 
-Before you build anything, settle these. Ask only for what you can't infer, in one message:
-- **Format:** `youtube` 1920x1080, `shorts` 1080x1920 (Shorts, TikTok, Reels), `square` 1080x1080, `portrait` 1080x1350 (Instagram/Facebook feed), `4k` 3840x2160, `dci` 4096x2160 (cinema). Any length up to 24 minutes and beyond; long renders take time (about one frame per screenshot).
-- **Length** and **scene list:** one line per scene with what the viewer sees and hears.
-- **Voiceover and music?** Both are local and free. If `status` says voice + music are not set up, run `bash <skill>/scripts/setup.sh` once. Use `"voice": false` for a silent video.
-- **AI clips?** They are billed and slow (minutes per clip). Use code scenes unless the user wants photoreal footage.
+Settle these before building. Ask only for what you can't infer, in one message:
+- **Format:** `youtube` 1920x1080, `4k` 3840x2160, `shorts` 1080x1920, `portrait` 1080x1350, `square` 1080x1080, `dci` 4096x2160. Any length from a few seconds to 24 minutes.
+- **Length and scene list:** one line per scene with what the viewer sees and hears.
+- **Voices and music:** one voice per character (`cast`) and a music mood, or `"voice": false` for a silent video.
 
-## 2. Write scenes
+## 2. Direct, then write scenes
 
-Each scene is a single self-contained HTML file. It sets `window.prism = { duration, render(t) }`, and `render(t)` draws the frame at `t` seconds. Read `references/scenes.md` before writing one: it has the rules (no clocks, seeded randomness, fit the viewport) and patterns for canvas, three.js, SVG and CSS. Start from `templates/title.html` (2D canvas, kinetic title) or `templates/three.html` (three.js scene with a camera move).
+Read `references/director.md` before planning. It covers the hook, pacing, shot sizes, camera moves, motion graphics, the style catalogue, the anti-slop checklist and sound levels. Read only the sections the job needs.
 
-Preview one scene quickly:
+Each scene is one self-contained HTML file that sets `window.prism = { duration, render(t) }`. Read `references/scenes.md` before writing one: no clocks, seeded randomness, fit the viewport, plus three.js and canvas patterns. Start from `templates/title.html` (2D kinetic title) or `templates/three.html` (three.js with a camera move). To preview a scene fast:
 ```bash
 python3 <script> render scene.html --format shorts --draft -o preview.mp4
 ```
 
 ## 3. Storyboard and build
 
-A storyboard is a JSON file. Scene paths are relative to the file.
 ```json
 {
   "format": "shorts",
-  "voice": {"name": "af_heart", "speed": 1.0},
-  "music": "upbeat", "music_volume": 0.15,
+  "voice": {"name": "am_michael", "speed": 1.0},
+  "cast": {"kid": "af_bella", "elder": {"name": "bm_george", "pitch": -2, "speed": 0.9}},
+  "music": "epic", "music_volume": 0.15,
   "captions": true,
   "transition": "fade", "transition_duration": 0.5,
   "scenes": [
-    {"html": "intro.html", "say": "Ever wondered how a prism works?"},
-    {"image": "photo.jpg", "duration": 4, "zoom": true, "transition": "slideleft"},
-    {"clip": "a drone shot over misty mountains at dawn", "duration": 8, "image": "start.png"},
-    {"video": "screen-recording.mp4", "audio_volume": 0.3, "say": "Here it is in action."}
+    {"html": "intro.html", "say": "For a thousand years, one city ruled the world."},
+    {"html": "kid.html", "speaker": "kid", "say": "Why did it fall?", "transition": "slideleft"},
+    {"image": "photo.jpg", "duration": 4, "zoom": true},
+    {"video": "screen.mp4", "audio_volume": 0.3, "speaker": "elder", "say": "Watch closely."}
   ]
 }
 ```
-Each scene has exactly one source: `html`, `clip` (AI prompt), `video` (existing file) or `image` (still with a slow zoom). On a `clip` scene, `image` is the start frame. Each scene lasts as long as the longest of its `duration`, its source and its `say` line. AI clips keep the length the provider returns.
+Each scene has one source: `html`, `video` or `image` (a still with a slow zoom). A scene lasts as long as the longest of its `duration`, its source and its `say` line. The voice comes from the storyboard `voice`, then the speaker's `cast` entry, then the scene's own `voice`. Blend voices with `+`, as in `af_bella+af_nicole`.
 
 ```bash
-python3 <script> build story.json --dry-run      # plan, and how many billed clips it would generate
-python3 <script> build story.json --draft        # quick preview at half size
-python3 <script> build story.json --yes          # final; --yes only after the user approves billed clips
+python3 <script> build story.json --dry-run   # plan
+python3 <script> build story.json --draft     # half-size preview
+python3 <script> build story.json             # final
 ```
-Voices: `af_heart` (default), `af_bella`, `af_nicole`, `am_michael`, `am_fenrir`, `bf_emma`, `bm_george`, `bm_lewis` and more (`af`/`am` US female/male, `bf`/`bm` UK). `music` is either a file or a generated mood: `calm`, `upbeat`, `tense`, `dreamy`. A mood track is seeded, so the same storyboard gives the same music.
+Builds are cached in `.prism/` next to the storyboard. A rebuild redoes only what changed.
 
-Builds are cached in `.prism/` next to the storyboard. A second build reuses every scene, voice line and clip that hasn't changed, so you never pay twice for a clip.
-
-Run `python3 <script> formats` for every transition name.
+Voices: US `af_heart` `af_bella` `af_nicole` `am_michael` `am_fenrir`, UK `bf_emma` `bm_george` `bm_lewis`, and more with the `af_`/`am_`/`bf_`/`bm_` prefixes. For a child, use a light female voice with `pitch` +2 to +4. For an old man, use `bm_george` with `pitch` -2 and `speed` 0.9. Music moods are `calm` `upbeat` `tense` `dreamy` `epic` `sad` `mystery`, or give a file. Captions are timed to each word, and the spoken word is highlighted. Run `python3 <script> formats` for every transition.
 
 ## 4. Review: required
 
-`render` and `build` finish with a review. It makes a contact sheet `<video>-sheet.png` with 12 frames and checks for black frames, silence and audio clipping. **Open the sheet with Read and look at it** before you tell the user the video is done. Fix anything broken: blank or cut-off text, a scene that didn't animate, text overlapping captions, or problems the review flagged. Re-run `review` on any video with `python3 <script> review video.mp4`.
+`render` and `build` finish with a review: a contact sheet `<video>-sheet.png` of 12 frames, plus checks for black frames, silence and clipping. **Open the sheet with Read before telling the user the video is done.** Fix blank or cut-off text, scenes that don't move and anything the review flagged. Re-run the checks with `python3 <script> review video.mp4`.
+
+## 5. Edit existing video
+
+Read `references/studio.md` for details. In short:
+```bash
+python3 <script> fetch URL                         # download with yt-dlp, only content the user may use
+python3 <script> analyze talk.mp4                  # style report + storyboard skeleton with the same rhythm
+python3 <script> highlights talk.mp4 --count 5     # ranked candidate clips from the transcript
+python3 <script> cut talk.mp4 --start 61.2 --end 92.8 --snap --reframe crop --captions -o clip1.mp4
+```
+Read the highlight texts yourself. Pick clips that make sense alone and end on a finished thought.
 
 ## Other commands
 
-- `clip "<prompt>" --duration 8 --format shorts [--image start.png] [--provider sora|veo] --dry-run`: makes one AI clip. Sora snaps to 4, 8 or 12s. Veo snaps to 4, 6 or 8s.
-- `voice "<text>" --voice am_michael --speed 1.1 -o line.wav`: makes one voice line locally.
-- `music --mood calm --duration 30 --seed 2 -o bed.wav`: makes one music track locally.
+- `voice "text" --voice am_michael --speed 1.1 --pitch -1 -o line.wav`: one voice line.
+- `music --mood calm --duration 30 --seed 2 -o bed.wav`: one music track.
+- `transcribe video.mp4 --print`: word-timed transcript (Whisper, local).
 
 ## Rules
 
-- Never generate an AI clip without the user's approval. Clips are billed by their provider. Show the `--dry-run` plan first.
-- Never print or log API keys. Never overwrite the user's files: outputs get `-2`, `-3`, ... suffixes.
-- Captions burn in only if this ffmpeg has libass. If it doesn't, they go to a `.srt` file next to the video, and `status` says so.
-- If a provider refuses a prompt or the request fails, report its error message verbatim. Don't silently rewrite the prompt to get around a safety filter.
+- Never overwrite the user's files. New outputs get `-2`, `-3` suffixes. A rebuild replaces only its own output.
+- Make original work. Don't copy logos, characters or a living artist's signature style. Analyze another video's rhythm and look, but never re-upload its content.
+- Rendering takes about one screenshot per frame. Tell the user the expected time for anything over 2 minutes.
 
 ## Settings (environment)
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `OPENAI_API_KEY` | Sora clips | none |
-| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Veo clips | none |
-| `PRISM_VIDEO_PROVIDER` | `sora` or `veo` | whichever key is set |
-| `PRISM_SORA_MODEL` / `PRISM_VEO_MODEL` | model ids | `sora-2` / `veo-3.0-generate-001` |
-| `PRISM_HOME` | where `setup.sh` puts the voice env and model | `~/.prism` |
-| `PRISM_PYTHON` | use this Python (with numpy + kokoro-onnx) for voice and music | the setup env |
+| `PRISM_HOME` | private env, voice model, Whisper cache | `~/.prism` |
+| `PRISM_PYTHON` | Python with numpy + kokoro-onnx | the setup env |
 | `PRISM_CHROME` | Chrome binary | auto-detected |
-| `PRISM_VCODEC` | ffmpeg encoder args, e.g. `-c:v libx264 -crf 20` | libx264, then libopenh264, then mpeg4 |
-| `PRISM_FRAME_TIMEOUT` / `PRISM_CLIP_TIMEOUT` / `PRISM_POLL_SECONDS` | seconds | 120 / 1200 / 10 |
+| `PRISM_GPU` | `1` lets Chrome use the GPU | off (software) |
+| `PRISM_FRAMES` | `png` for lossless frames | `jpeg` |
+| `PRISM_VCODEC` | ffmpeg encoder args, e.g. `-c:v libx264 -crf 20` | libx264 |
+| `PRISM_WHISPER` | Whisper model: `tiny` `base` `small` `medium` | `base` |
+| `PRISM_MAX_TEMP` | pause rendering above this CPU temperature (°C) | 85 |
+| `PRISM_FRAME_TIMEOUT` | seconds per frame | 120 |

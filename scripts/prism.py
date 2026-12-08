@@ -3,7 +3,6 @@
 
 Python 3.8+ standard library, plus ffmpeg and Chrome/Chromium. No npm.
   render  HTML scene (three.js, canvas, SVG, GSAP...) -> MP4, frame-exact via Chrome DevTools
-  clip    AI video clip with OpenAI Sora or Google Veo
   voice   voiceover with Kokoro, a local voice model (no API key)
   music   generated music bed by mood (no API key)
   build   storyboard JSON -> finished video (voice, captions, music, transitions)
@@ -14,7 +13,6 @@ import base64
 import hashlib
 import json
 import math
-import mimetypes
 import os
 import re
 import shutil
@@ -28,7 +26,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from functools import lru_cache, partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,8 +34,7 @@ FORMATS = {"youtube": (1920, 1080), "shorts": (1080, 1920), "square": (1080, 108
            "portrait": (1080, 1350), "4k": (3840, 2160), "dci": (4096, 2160)}
 TRANSITIONS = ["fade", "dissolve", "wipeleft", "wiperight", "slideleft", "slideup", "circleopen",
                "radial", "smoothleft", "zoomin", "fadeblack", "fadewhite"]
-KEY_VARS = ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "PRISM_VIDEO_PROVIDER"]
-MOODS = ["calm", "upbeat", "tense", "dreamy"]
+MOODS = ["calm", "upbeat", "tense", "dreamy", "epic", "sad", "mystery"]
 AUDIO = Path(__file__).resolve().with_name("audio.py")
 PRISM_HOME = Path(os.environ.get("PRISM_HOME", Path.home() / ".prism"))
 
@@ -61,6 +57,33 @@ def note(msg):
 def need(tool):
     return shutil.which(tool) or die(f"{tool} not found. Install ffmpeg (Fedora: sudo dnf install ffmpeg-free, "
                                      f"Ubuntu: sudo apt install ffmpeg, macOS: brew install ffmpeg).", 2)
+
+
+def lowprio():
+    """Child processes run at nice 10 so the desktop stays responsive while rendering."""
+    if hasattr(os, "nice"):
+        os.nice(10)
+
+
+def cpu_temp():
+    """Hottest thermal zone in degrees C, or None where the OS doesn't expose it (macOS, Windows)."""
+    temps = []
+    for z in Path("/sys/class/thermal").glob("thermal_zone*/temp"):
+        try:
+            temps.append(int(z.read_text()) / 1000)
+        except (OSError, ValueError):
+            pass
+    return max(temps) if temps else None
+
+
+def cool_down(hot=float(os.environ.get("PRISM_MAX_TEMP", 85)), ok=None):
+    """Pause before starting more work while the CPU is above `hot` C, until it drops 10 C."""
+    t = cpu_temp()
+    if t is None or t < hot:
+        return
+    note(f"CPU at {t:.0f} C, pausing until it cools")
+    while (t := cpu_temp()) is not None and t > (ok or hot - 10):
+        time.sleep(3)
 
 
 def ff(*args, cwd=None):
@@ -90,6 +113,13 @@ def vcodec():
 
 def venc():
     return [*vcodec(), "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+
+
+def scene_enc():
+    """Intermediate scene renders are re-encoded at assembly, so use a fast, near-lossless, 2-thread encode."""
+    if not os.environ.get("PRISM_VCODEC") and ff_has("encoders", "libx264"):
+        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-threads", "2", "-pix_fmt", "yuv420p"]
+    return venc()
 
 
 AENC = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
@@ -159,48 +189,6 @@ def http(url, data=None, headers=None, timeout=600):
         die(f"HTTP {e.code} from {url.split('?')[0]}: {e.read().decode('utf-8', 'replace')[:2000]}")
     except urllib.error.URLError as e:
         die(f"cannot reach {url.split('?')[0]}: {e.reason}")
-
-
-def post_json(url, obj, headers=None):
-    return json.loads(http(url, json.dumps(obj).encode(), {"Content-Type": "application/json", **(headers or {})}))
-
-
-def multipart(fields, files):
-    bd = uuid.uuid4().hex
-    out = bytearray()
-    for k, v in fields.items():
-        out += f'--{bd}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
-    for k, p in files:
-        ctype = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
-        out += (f'--{bd}\r\nContent-Disposition: form-data; name="{k}"; filename="{Path(p).name}"\r\n'
-                f"Content-Type: {ctype}\r\n\r\n").encode() + Path(p).read_bytes() + b"\r\n"
-    out += f"--{bd}--\r\n".encode()
-    return bytes(out), f"multipart/form-data; boundary={bd}"
-
-
-def poll(fetch, done, label):
-    interval = float(os.environ.get("PRISM_POLL_SECONDS", 10))
-    deadline = time.time() + float(os.environ.get("PRISM_CLIP_TIMEOUT", 1200))
-    start, last = time.time(), 0.0
-    while True:
-        job = fetch()
-        if done(job):
-            return job
-        if time.time() > deadline:
-            die(f"{label} still not finished after {time.time() - start:.0f}s; it may still finish on the provider's side")
-        if time.time() - last > 30:
-            note(f"{label}: waiting ({time.time() - start:.0f}s)")
-            last = time.time()
-        time.sleep(interval)
-
-
-def openai_base():
-    return os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-
-
-def openai_auth():
-    key = os.environ.get("OPENAI_API_KEY") or die("OPENAI_API_KEY is not set", 2)
-    return {"Authorization": f"Bearer {key}"}
 
 
 # ---------------------------------------------------------------- Chrome DevTools (minimal WebSocket client)
@@ -288,13 +276,17 @@ def find_chrome():
 class Chrome:
     def __init__(self, w, h):
         self.dir = tempfile.mkdtemp(prefix="prism-chrome-")
+        # WebGL on the integrated GPU (Mesa) unless PRISM_GPU=0; the env pins Mesa so a discrete NVIDIA GPU stays off
+        gpu = ["--enable-gpu", "--use-angle=gl", "--ignore-gpu-blocklist"] if os.environ.get("PRISM_GPU", "1") != "0" \
+            else ["--enable-unsafe-swiftshader"]
+        env = {**os.environ, "DRI_PRIME": "0", "__NV_PRIME_RENDER_OFFLOAD": "0", "__GLX_VENDOR_LIBRARY_NAME": "mesa"}
         self.proc = subprocess.Popen(
             [find_chrome(), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.dir}",
-             "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--mute-audio",
-             "--enable-unsafe-swiftshader", "--disable-background-timer-throttling",
+             "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--mute-audio", *gpu,
+             "--disable-background-timer-throttling",
              "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
              f"--window-size={max(w, 800)},{max(h, 600)}", "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, preexec_fn=lowprio)
         self.errors, self.n = [], 0
         port_file, deadline = Path(self.dir) / "DevToolsActivePort", time.time() + 30
         try:
@@ -391,14 +383,20 @@ def render_html(scene, out, w, h, fps, duration=None):
             die(f"{scene.name}: no duration; pass --duration or set window.prism.duration", 2)
         frames = max(1, round(dur * fps))
         note(f"rendering {scene.name}: {frames} frames, {w}x{h} @ {fps} fps")
+        # JPEG q95 frames encode and decode several times faster than PNG; PRISM_FRAMES=png for lossless frames
+        fmt = "png" if os.environ.get("PRISM_FRAMES") == "png" else "jpeg"
+        shot = {"format": fmt, "optimizeForSpeed": True, **({"quality": 95} if fmt == "jpeg" else {})}
         enc = subprocess.Popen([need("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe",
-                                "-framerate", str(fps), "-c:v", "png", "-i", "-", *venc(), "-r", str(fps), str(part)],
-                               stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                                "-framerate", str(fps), "-c:v", "mjpeg" if fmt == "jpeg" else "png", "-i", "-",
+                                *scene_enc(), "-r", str(fps), str(part)],
+                               stdin=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=lowprio)
         step = max(1, frames // 10)
         for i in range(frames):
+            if i % 300 == 299:
+                cool_down()
             chrome.eval(f"Promise.resolve(window.prism.render({i / fps!r})).then(() => new Promise(r => "
                         f"requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))")
-            png = base64.b64decode(chrome.call("Page.captureScreenshot", format="png")["data"])
+            png = base64.b64decode(chrome.call("Page.captureScreenshot", **shot)["data"])
             try:
                 enc.stdin.write(png)
             except BrokenPipeError:
@@ -419,87 +417,7 @@ def render_html(scene, out, w, h, fps, duration=None):
         part.unlink(missing_ok=True)
 
 
-# ---------------------------------------------------------------- AI clips, voice, stills
-
-def snap(x, allowed):
-    return min(allowed, key=lambda a: (abs(a - x), -a))
-
-
-def fit_image(src, w, h, tmpdir):
-    out = Path(tmpdir) / f"ref-{w}x{h}.png"
-    ff("-i", src, "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}", "-frames:v", "1", out)
-    return out
-
-
-def clip_provider(pref=None):
-    p = pref or os.environ.get("PRISM_VIDEO_PROVIDER")
-    if p:
-        if p not in ("sora", "veo"):
-            die(f"unknown video provider '{p}' (sora, veo)", 2)
-        return p
-    if os.environ.get("OPENAI_API_KEY"):
-        return "sora"
-    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
-        return "veo"
-    die("no AI video provider: set OPENAI_API_KEY (Sora) or GEMINI_API_KEY (Veo)", 2)
-
-
-def run_sora(prompt, seconds, vertical, image, out, model=None):
-    auth, base = openai_auth(), openai_base()
-    size = "720x1280" if vertical else "1280x720"
-    secs = snap(seconds, [4, 8, 12])
-    model = model or os.environ.get("PRISM_SORA_MODEL", "sora-2")
-    with tempfile.TemporaryDirectory() as tmp:
-        files = [("input_reference", fit_image(image, *map(int, size.split("x")), tmp))] if image else []
-        body, ctype = multipart({"model": model, "prompt": prompt, "seconds": str(secs), "size": size}, files)
-        job = json.loads(http(base + "/videos", body, {"Content-Type": ctype, **auth}))
-    vid = job["id"]
-    job = poll(lambda: json.loads(http(f"{base}/videos/{vid}", headers=auth)),
-               lambda j: j.get("status") in ("completed", "failed", "cancelled"), f"Sora job {vid}")
-    if job.get("status") != "completed":
-        die(f"Sora job {vid} {job.get('status')}: {json.dumps(job.get('error'))}")
-    Path(out).write_bytes(http(f"{base}/videos/{vid}/content", headers=auth))
-    return {"provider": "sora", "model": model, "seconds": secs, "size": size, "job": vid}
-
-
-def run_veo(prompt, seconds, vertical, image, out, model=None, negative=None):
-    key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or die("GEMINI_API_KEY is not set", 2)
-    base = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-    hdr = {"x-goog-api-key": key}
-    model = model or os.environ.get("PRISM_VEO_MODEL", "veo-3.0-generate-001")
-    secs = snap(seconds, [4, 6, 8])
-    inst = {"prompt": prompt}
-    if image:
-        inst["image"] = {"bytesBase64Encoded": base64.b64encode(Path(image).read_bytes()).decode(),
-                         "mimeType": mimetypes.guess_type(str(image))[0] or "image/png"}
-    params = {"aspectRatio": "9:16" if vertical else "16:9"}
-    if secs != 8:
-        params["durationSeconds"] = secs
-    if negative:
-        params["negativePrompt"] = negative
-    op = post_json(f"{base}/models/{model}:predictLongRunning", {"instances": [inst], "parameters": params}, hdr)
-    name = op["name"]
-    op = poll(lambda: json.loads(http(f"{base}/{name}", headers=hdr)), lambda o: o.get("done"), f"Veo {name}")
-    if op.get("error"):
-        die(f"Veo failed: {op['error'].get('message', op['error'])}")
-    samples = ((op.get("response") or {}).get("generateVideoResponse") or {}).get("generatedSamples") or []
-    if not samples:
-        die(f"Veo returned no video: {json.dumps(op.get('response'))[:800]}")
-    Path(out).write_bytes(http(samples[0]["video"]["uri"], headers=hdr))
-    return {"provider": "veo", "model": model, "seconds": secs, "aspect": params["aspectRatio"], "job": name}
-
-
-def make_clip(prompt, seconds, vertical, image, out, provider=None, model=None, negative=None):
-    if image and not Path(image).is_file():
-        die(f"no such image: {image}", 2)
-    p = clip_provider(provider)
-    note(f"generating {p} clip ({seconds:g}s requested); this is billed by your provider")
-    part = Path(out).with_name(Path(out).stem + ".part.mp4")
-    meta = (run_sora(prompt, seconds, vertical, image, part, model) if p == "sora"
-            else run_veo(prompt, seconds, vertical, image, part, model, negative))
-    part.replace(out)
-    return meta
-
+# ---------------------------------------------------------------- voice, stills
 
 def audio_python():
     """The private Python env from scripts/setup.sh (numpy + kokoro-onnx), or PRISM_PYTHON."""
@@ -521,8 +439,8 @@ def audio(*args):
         die(f"audio failed ({p.returncode}): {(p.stderr or p.stdout).strip()}")
 
 
-def tts(text, out, voice="af_heart", speed=1.0):
-    audio("voice", text, "-o", out, "--voice", voice, "--speed", speed)
+def tts(text, out, voice="af_heart", speed=1.0, pitch=0.0):
+    audio("voice", text, "-o", out, "--voice", voice, "--speed", speed, "--pitch", pitch)
 
 
 def still_clip(image, out, w, h, fps, dur, zoom=True):
@@ -600,13 +518,38 @@ def ts(t, srt=False):
     return f"{int(hh)}:{int(mm):02d}:{ss:05.2f}"
 
 
+def word_chunks(words, size):
+    """Group timed words into caption chunks: break at `size` words, at punctuation, or at a pause >= 0.25 s."""
+    out, cur = [], []
+    for i, wd in enumerate(words):
+        cur.append(wd)
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if not nxt or len(cur) >= size or re.search(r"[.!?,;:]$", wd["w"]) or nxt["s"] - wd["e"] >= 0.25:
+            out.append(cur)
+            cur = []
+    return out
+
+
 def captions(cues, w, h, ass_path, srt_path, font="Sans", vertical=False):
-    """cues: (start, span, text). Text is split into short chunks timed by length across the span."""
+    """cues: (start, span, text, words). With word times (from the voice), the spoken word is highlighted;
+    otherwise text is split into short chunks timed by length across the span."""
     size = round(h * (0.045 if vertical else 0.055))
     margin_v = round(h * (0.28 if vertical else 0.07))
     pop = r"{\fscx85\fscy85\t(0,90,\fscx100\fscy100)}" if vertical else ""
     events, srt = [], []
-    for start, span, text in cues:
+    hi = r"{\c&H00E0FF&}"   # active word in #FFE000
+    for start, span, text, words in cues:
+        if words:
+            for chunk in word_chunks(words, 3 if vertical else 6):
+                clean = [c["w"].replace("{", "(").replace("}", ")").replace("\\", "/") for c in chunk]
+                for j, c in enumerate(chunk):
+                    end = chunk[j + 1]["s"] if j + 1 < len(chunk) else c["e"] + 0.15
+                    line = " ".join(hi + x + r"{\c&HFFFFFF&}" if k == j else x for k, x in enumerate(clean))
+                    events.append(f"Dialogue: 0,{ts(start + c['s'])},{ts(start + end)},Default,,0,0,0,,"
+                                  f"{pop if j == 0 else ''}{line}")
+                srt.append(f"{len(srt) + 1}\n{ts(start + chunk[0]['s'], True)} --> "
+                           f"{ts(start + chunk[-1]['e'] + 0.15, True)}\n{' '.join(clean)}\n")
+            continue
         parts = chunk_words(text, 3 if vertical else 7)
         total = sum(len(p) + 4 for p in parts) or 1
         t = start
@@ -710,23 +653,9 @@ def cmd_render(a):
         review(out)
 
 
-def cmd_clip(a):
-    vertical = a.format in ("shorts", "portrait")
-    if a.dry_run:
-        print(f"plan: provider={clip_provider(a.provider)} seconds~{a.duration:g} vertical={vertical} "
-              f"start-image={a.image or 'none'} (billed per second)")
-        return
-    slug = re.sub(r"[^a-z0-9]+", "-", a.prompt.lower()).strip("-")[:40].strip("-") or "clip"
-    out = unique(Path(a.out) if a.out else Path("prism-clips") / f"{time.strftime('%Y-%m-%d_%H%M%S')}_{slug}.mp4")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    meta = make_clip(a.prompt, a.duration, vertical, a.image, out, a.provider, a.model, a.negative)
-    out.with_suffix(".json").write_text(json.dumps({"prompt": a.prompt, "image": a.image, **meta}, indent=2) + "\n")
-    print(out.resolve())
-
-
 def cmd_voice(a):
     out = unique(Path(a.out))
-    tts(a.text, out, a.voice, a.speed)
+    tts(a.text, out, a.voice, a.speed, a.pitch)
     print(f"{out.resolve()}  ({probe(out)['duration']:.2f}s)")
 
 
@@ -739,11 +668,9 @@ def cmd_music(a):
 
 
 def scene_kind(s, i):
-    kinds = [k for k in ("html", "clip", "video", "image") if k in s]
-    if "clip" in s and "image" in kinds:
-        kinds.remove("image")  # on a clip, image is the image-to-video start frame, not a scene of its own
+    kinds = [k for k in ("html", "video", "image") if k in s]
     if len(kinds) != 1:
-        die(f"scene {i + 1}: needs exactly one of html, clip, video, image (got {kinds or 'none'})", 2)
+        die(f"scene {i + 1}: needs exactly one of html, video, image (got {kinds or 'none'})", 2)
     return kinds[0]
 
 
@@ -761,10 +688,8 @@ def cmd_build(a):
     scenes = sb.get("scenes") or die("storyboard has no scenes", 2)
     kinds = [scene_kind(s, i) for i, s in enumerate(scenes)]
     for s, k in zip(scenes, kinds):
-        if k != "clip" and not (root / s[k]).is_file():
+        if not (root / s[k]).is_file():
             die(f"missing file: {root / s[k]}", 2)
-        if k == "clip" and s.get("image") and not (root / s["image"]).is_file():
-            die(f"missing file: {root / s['image']}", 2)
         if s.get("transition", "fade") not in TRANSITIONS + ["none"]:
             die(f"unknown transition '{s['transition']}'. Use one of: {', '.join(TRANSITIONS)}", 2)
     voice_cfg = sb.get("voice", {})
@@ -774,37 +699,42 @@ def cmd_build(a):
              "building without voiceover")
         want_voice = False
     voice_cfg = voice_cfg if isinstance(voice_cfg, dict) else {}
+    # a cast entry is a voice name ("af_bella") or settings ({"name": ..., "speed": ..., "pitch": ...})
+    cast = {k: v if isinstance(v, dict) else {"name": v} for k, v in sb.get("cast", {}).items()}
+    for i, s in enumerate(scenes):
+        if s.get("speaker") and s["speaker"] not in cast:
+            die(f"scene {i + 1}: speaker {s['speaker']!r} is not in cast ({', '.join(cast) or 'empty'})", 2)
     work = root / ".prism" / sb_path.stem
     work.mkdir(parents=True, exist_ok=True)
     out = root / (a.out or sb.get("output") or f"{sb_path.stem}.mp4")
 
-    def clip_key(s):
-        return digest("clip", s["clip"], s.get("duration", 8), vertical, s.get("provider"), s.get("model"),
-                      s.get("negative"), root / s["image"] if s.get("image") else None)
-
-    pending = [s for s, k in zip(scenes, kinds) if k == "clip" and not (work / f"clip-{clip_key(s)}.mp4").exists()]
-    billed = sum(s.get("duration", 8) for s in pending)
     plan = (f"plan: {len(scenes)} scenes, {w}x{h} @ {fps} fps, voice={'on' if want_voice else 'off'}, "
-            f"captions={'on' if sb.get('captions', True) else 'off'}, music={sb.get('music') or 'none'}, "
-            f"new AI clips={len(pending)} (~{billed:g}s billed), out={out}")
+            f"captions={'on' if sb.get('captions', True) else 'off'}, music={sb.get('music') or 'none'}, out={out}")
     if a.dry_run:
         print(plan)
         return
-    if pending and not a.yes:
-        die(f"{plan}\nThis would generate {len(pending)} AI clip(s). Confirm with the user, then rerun with --yes.", 3)
     T = float(sb.get("transition_duration", 0.5))
     parts, durs, trans, cues = [], [], [], []
+
+    def voice_line(s):
+        """Voice file and its length for a scene's `say` line (cached), or (None, 0).
+        Voice = storyboard `voice`, then the scene speaker's entry in `cast`, then the scene's own `voice`."""
+        if not (want_voice and s.get("say")):
+            return None, 0.0
+        cfg = {**voice_cfg, **cast.get(s.get("speaker"), {}), **(s["voice"] if isinstance(s.get("voice"), dict) else {})}
+        vk = digest(s["say"], cfg)
+        voice = work / f"voice-{vk}.wav"
+        if not voice.exists():
+            tmp = work / f"voice-{vk}.part.wav"
+            tts(s["say"], tmp, cfg.get("name", "af_heart"), cfg.get("speed", 1.0), cfg.get("pitch", 0))
+            if tmp.with_suffix(".words.json").exists():
+                tmp.with_suffix(".words.json").replace(voice.with_suffix(".words.json"))
+            tmp.replace(voice)
+        return voice, probe(voice)["duration"]
+
     for i, (s, kind) in enumerate(zip(scenes, kinds)):
         note(f"scene {i + 1}/{len(scenes)}: {kind}")
-        voice, vdur = None, 0.0
-        if want_voice and s.get("say"):
-            vk = digest(s["say"], voice_cfg)
-            voice = work / f"voice-{vk}.wav"
-            if not voice.exists():
-                tmp = work / f"voice-{vk}.part.wav"
-                tts(s["say"], tmp, voice_cfg.get("name", "af_heart"), voice_cfg.get("speed", 1.0))
-                tmp.replace(voice)
-            vdur = probe(voice)["duration"]
+        voice, vdur = voice_line(s)
         need_d = vdur + 0.4 if voice else 0.0
         want = s.get("duration")
         if kind == "html":
@@ -812,11 +742,6 @@ def cmd_build(a):
             raw = work / f"html-{digest(root / s['html'], d, w, h, fps)}.mp4"
             if not raw.exists():
                 render_html(root / s["html"], raw, w, h, fps, d)
-        elif kind == "clip":
-            raw = work / f"clip-{clip_key(s)}.mp4"
-            if not raw.exists():
-                make_clip(s["clip"], s.get("duration", 8), vertical, root / s["image"] if s.get("image") else None,
-                          raw, s.get("provider"), s.get("model"), s.get("negative"))
         elif kind == "video":
             raw = root / s["video"]
         else:
@@ -824,8 +749,7 @@ def cmd_build(a):
             raw = work / f"image-{digest(root / s['image'], d, w, h, fps, s.get('zoom', True))}.mp4"
             if not raw.exists():
                 still_clip(root / s["image"], raw, w, h, fps, d, s.get("zoom", True))
-        # AI clips come back at the provider's snapped length; use it rather than freezing a frame to hit `duration`
-        dur = max((None if kind == "clip" else want) or probe(raw)["duration"], need_d)
+        dur = max(want or probe(raw)["duration"], need_d)
         keep = float(s.get("audio_volume", 0.25 if voice else 1.0))
         norm = work / f"scene-{i:02d}-{digest(raw, dur, w, h, fps, voice and voice.name, keep)}.mp4"
         if not norm.exists():
@@ -834,7 +758,8 @@ def cmd_build(a):
         durs.append(dur)
         trans.append(s.get("transition", "fade"))
         if s.get("say") and (sb.get("captions", True)):
-            cues.append([i, vdur or dur, s["say"]])
+            wf = voice.with_suffix(".words.json") if voice else None
+            cues.append([i, vdur or dur, s["say"], json.loads(wf.read_text()) if wf and wf.exists() else None])
     if any(t == "none" for t in trans[1:]):
         T = 0.0
     T = min(T, min(durs) / 2)
@@ -846,7 +771,7 @@ def cmd_build(a):
     ass = None
     if cues:
         ass = work / "captions.ass"
-        captions([(starts[i] + 0.05, span, text) for i, span, text in cues], w, h, ass, out.with_suffix(".srt"),
+        captions([(starts[i] + 0.05, span, text, wd) for i, span, text, wd in cues], w, h, ass, out.with_suffix(".srt"),
                  sb.get("captions_font", "Sans"), vertical)
         if not ff_has("filters", "subtitles"):
             warn(f"this ffmpeg has no subtitles filter (libass): captions saved to {out.with_suffix('.srt')} only")
@@ -884,11 +809,6 @@ def cmd_status(a):
     if shutil.which("ffmpeg"):
         print(f"video encoder: {vcodec()[1]}")
         print(f"captions (libass): {'yes' if ff_has('filters', 'subtitles') else 'no, .srt only'}")
-    for env in KEY_VARS:
-        print(f"{env}: {'set' if os.environ.get(env) else 'not set'}")
-    ai = os.environ.get("PRISM_VIDEO_PROVIDER") or ("sora" if os.environ.get("OPENAI_API_KEY") else
-                                                       "veo" if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") else None)
-    print(f"AI clips: {ai or 'off (set OPENAI_API_KEY or GEMINI_API_KEY)'}")
     print(f"voice + music: {'ready (local Kokoro)' if voice_ready() else 'not set up (run bash ' + str(AUDIO.with_name('setup.sh')) + ')'}")
 
 
@@ -898,7 +818,13 @@ def cmd_formats(a):
     print("transitions: " + ", ".join(TRANSITIONS) + ", none")
 
 
+STUDIO = ("fetch", "transcribe", "analyze", "highlights", "cut")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in STUDIO:   # existing-video tools live in analyze.py (private env)
+        py = audio_python() or die(f"studio tools are not set up: run bash {AUDIO.with_name('setup.sh')}", 2)
+        sys.exit(subprocess.run([py, str(AUDIO.with_name("analyze.py")), *sys.argv[1:]]).returncode)
     ap = argparse.ArgumentParser(prog="prism", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -912,22 +838,12 @@ def main():
     r.add_argument("--draft", action="store_true", help="half resolution, for quick previews")
     r.add_argument("--no-review", action="store_true")
 
-    c = sub.add_parser("clip", help="AI video clip (Sora or Veo)")
-    c.add_argument("prompt")
-    c.add_argument("--duration", type=float, default=8, help="seconds; snapped to what the provider allows")
-    c.add_argument("--format", default="youtube", help="youtube/square -> landscape, shorts/portrait -> vertical")
-    c.add_argument("--image", help="start frame")
-    c.add_argument("--provider", help="sora | veo (default: auto)")
-    c.add_argument("--model")
-    c.add_argument("--negative", help="what to avoid (Veo)")
-    c.add_argument("-o", "--out")
-    c.add_argument("--dry-run", action="store_true")
-
     v = sub.add_parser("voice", help="voiceover with Kokoro (local, no API key)")
     v.add_argument("text")
     v.add_argument("-o", "--out", default="voice.wav")
-    v.add_argument("--voice", default="af_heart", help="Kokoro voice, e.g. af_heart, am_michael, bf_emma, bm_george")
+    v.add_argument("--voice", default="af_heart", help="Kokoro voice, e.g. af_heart, bm_george; blend with af_bella+af_nicole")
     v.add_argument("--speed", type=float, default=1.0, help="0.5 to 2.0 (default 1.0)")
+    v.add_argument("--pitch", type=float, default=0.0, help="semitones, -6 to 6 (default 0)")
 
     mu = sub.add_parser("music", help="generated music bed (local, no API key)")
     mu.add_argument("--mood", default="calm", help=f"one of: {', '.join(MOODS)}")
@@ -943,17 +859,18 @@ def main():
     b.add_argument("--fps", type=int)
     b.add_argument("--draft", action="store_true", help="half resolution and fps, for quick previews")
     b.add_argument("--dry-run", action="store_true", help="print the plan, render nothing")
-    b.add_argument("--yes", action="store_true", help="allow billed AI clip generation")
     b.add_argument("--no-review", action="store_true")
 
     rv = sub.add_parser("review", help="contact sheet + checks")
     rv.add_argument("video")
     rv.add_argument("--frames", type=int, default=12)
 
-    sub.add_parser("status", help="tools and providers (never prints keys)")
+    sub.add_parser("status", help="check tools, voice and music setup")
     sub.add_parser("formats", help="list formats and transitions")
+    for c in STUDIO:
+        sub.add_parser(c, help="existing videos: see analyze.py --help (" + c + ")")
     a = ap.parse_args()
-    {"render": cmd_render, "clip": cmd_clip, "voice": cmd_voice, "music": cmd_music, "build": cmd_build, "review": cmd_review,
+    {"render": cmd_render, "voice": cmd_voice, "music": cmd_music, "build": cmd_build, "review": cmd_review,
      "status": cmd_status, "formats": cmd_formats}[a.cmd](a)
 
 

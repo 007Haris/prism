@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One-time setup for Prism's local voice and music. No API key, no account.
-# Makes a private Python env in ~/.prism (or $PRISM_HOME) with numpy + kokoro-onnx,
+# Makes a private Python env in ~/.prism (or $PRISM_HOME) with numpy, kokoro-onnx, faster-whisper
+# and yt-dlp (Whisper downloads its model, ~145 MB for base, on first use),
 # and downloads the Kokoro voice model (~340 MB, Apache-2.0). Safe to re-run.
 set -euo pipefail
 H="${PRISM_HOME:-$HOME/.prism}"
@@ -19,10 +20,11 @@ if [ ! -x "$V/bin/python" ]; then
     "$PY" -m venv "$V"
   fi
 fi
-if ! "$V/bin/python" -c "import numpy, kokoro_onnx" 2>/dev/null; then
-  echo "installing numpy + kokoro-onnx into $V"
-  if command -v uv >/dev/null; then uv pip install --python "$V/bin/python" -q numpy kokoro-onnx
-  else "$V/bin/python" -m pip install -q --upgrade pip numpy kokoro-onnx; fi
+PKGS="numpy kokoro-onnx faster-whisper yt-dlp"
+if ! "$V/bin/python" -c "import numpy, kokoro_onnx, faster_whisper, yt_dlp" 2>/dev/null; then
+  echo "installing $PKGS into $V"
+  if command -v uv >/dev/null; then uv pip install --python "$V/bin/python" -q $PKGS
+  else "$V/bin/python" -m pip install -q --upgrade pip $PKGS; fi
 fi
 
 URL=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
