@@ -37,6 +37,9 @@ TRANSITIONS = ["fade", "dissolve", "wipeleft", "wiperight", "slideleft", "slideu
 MOODS = ["calm", "upbeat", "tense", "dreamy", "epic", "sad", "mystery"]
 AUDIO = Path(__file__).resolve().with_name("audio.py")
 PRISM_HOME = Path(os.environ.get("PRISM_HOME", Path.home() / ".prism"))
+# Final videos land here; previews, contact sheets and caches go to the temp dir.
+OUT_DIR = Path(os.environ.get("PRISM_OUT_DIR", Path.home() / "Prism-Production"))
+SCRATCH = Path(tempfile.gettempdir()) / "prism"
 
 
 # ---------------------------------------------------------------- basics
@@ -201,6 +204,13 @@ def digest(*parts):
             h.update(json.dumps(p, sort_keys=True, default=str).encode())
         h.update(b"\0")
     return h.hexdigest()[:12]
+
+
+def final_path(name, draft=False):
+    """Where an output goes when the user gave no -o: finals to OUT_DIR, drafts to scratch."""
+    d = SCRATCH if draft else OUT_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    return unique(d / Path(name).name)
 
 
 def unique(path):
@@ -645,7 +655,8 @@ def review(video, frames=12):
     cols = 6 if vertical else 4
     rows = math.ceil(frames / cols)
     tw = 240 if vertical else 400
-    sheet = video.with_name(video.stem + "-sheet.png")
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    sheet = SCRATCH / (video.stem + "-sheet.png")
     base = f"fps={frames / dur:.6f},scale={tw}:-2"
     label = (",drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=18:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=4"
              if ff_has("filters", "drawtext") else "")
@@ -670,6 +681,10 @@ def review(video, frames=12):
     print(f"sheet: {sheet.resolve()}  ({frames} frames, left to right, one every {dur / frames:.2f}s)")
     problems = []
     for s, e in blacks:
+        s, e = float(s), float(e)
+        # a short fade from or to black at the very start or end is deliberate, not a problem
+        if e - s < 1.5 and (s < 0.05 or e > dur - 0.05):
+            continue
         problems.append(f"black frames {float(s):.2f}s-{float(e):.2f}s")
     if info["audio"] and peak and peak[1] != "-inf" and float(peak[1]) > -0.3:
         problems.append(f"audio peaks at {peak[1]} dB, may clip")
@@ -683,7 +698,7 @@ def review(video, frames=12):
 
 def cmd_render(a):
     w, h = dims(a.format, a.size, a.draft)
-    out = Path(a.out or Path(a.scene).with_suffix(".mp4"))
+    out = Path(a.out) if a.out else final_path(Path(a.scene).with_suffix(".mp4").name, a.draft)
     render_html(a.scene, out, w, h, a.fps, a.duration)
     print(out.resolve())
     if not a.no_review:
@@ -743,7 +758,7 @@ def cmd_build(a):
             die(f"scene {i + 1}: speaker {s['speaker']!r} is not in cast ({', '.join(cast) or 'empty'})", 2)
     work = root / ".prism" / sb_path.stem
     work.mkdir(parents=True, exist_ok=True)
-    out = root / (a.out or sb.get("output") or f"{sb_path.stem}.mp4")
+    out = root / a.out if a.out else final_path(sb.get("output") or f"{sb_path.stem}.mp4", a.draft)
 
     plan = (f"plan: {len(scenes)} scenes, {w}x{h} @ {fps} fps, voice={'on' if want_voice else 'off'}, "
             f"captions={'on' if sb.get('captions', True) else 'off'}, music={sb.get('music') or 'none'}, out={out}")
@@ -830,6 +845,8 @@ def cmd_build(a):
     print(out.resolve())
     if not a.no_review:
         review(out)
+    if not (a.keep or a.draft):
+        shutil.rmtree(work, ignore_errors=True)  # cache is only for rebuilds; --keep holds it
 
 
 def cmd_review(a):
@@ -897,6 +914,7 @@ def main():
     b.add_argument("--draft", action="store_true", help="half resolution and fps, for quick previews")
     b.add_argument("--dry-run", action="store_true", help="print the plan, render nothing")
     b.add_argument("--no-review", action="store_true")
+    b.add_argument("--keep", action="store_true", help="keep the .prism cache so a rebuild reuses scenes and voice")
 
     rv = sub.add_parser("review", help="contact sheet + checks")
     rv.add_argument("video")

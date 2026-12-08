@@ -21,7 +21,7 @@ The score is a shortlist, not a decision. Read each text and keep clips that:
 - last 15-60 s for shorts
 
 ## cut: make a clip
-`cut video.mp4 --start S --end E [--snap] [--reframe crop|blur] [--format shorts] [--x 0.5] [--captions] -o clip.mp4`
+`cut video.mp4 --start S --end E [--snap] [--reframe crop|blur] [--format shorts] [--x 0.5] [--captions] [-o clip.mp4]` (without `-o`, the clip goes to `~/Prism-Production/`)
 - `--snap` moves the start and end to word boundaries, so no word is cut in half.
 - `--reframe crop` makes a 9:16 crop around `--x` (0 = left, 1 = right). Use it when one speaker stays in place.
 - `--reframe blur` fits the whole frame over a blurred, zoomed copy of itself. Use it for wide shots, slides and two speakers.

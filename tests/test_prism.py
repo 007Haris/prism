@@ -90,7 +90,8 @@ class PrismTest(unittest.TestCase):
 
     def z(self, *args, python=None):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "GEMINI_", "GOOGLE_", "PRISM_"))}
-        e.update(PRISM_HOME=str(self.dir / "home"), PRISM_PYTHON=str(python or self.fake))
+        e.update(PRISM_HOME=str(self.dir / "home"), PRISM_PYTHON=str(python or self.fake),
+                 PRISM_OUT_DIR=str(self.dir), TMPDIR=str(self.dir))
         return subprocess.run([sys.executable, str(SCRIPT), *map(str, args)], env=e, capture_output=True,
                               text=True, timeout=300, cwd=self.dir)
 
@@ -106,7 +107,7 @@ class PrismTest(unittest.TestCase):
         r, g, b = pixel(self.dir / "out.mp4", 0.8)
         self.assertTrue(b > 200 and r < 60, (r, g, b))
         self.assertIn("sheet:", p.stdout)
-        self.assertTrue((self.dir / "out-sheet.png").is_file())
+        self.assertTrue((self.dir / "prism" / "out-sheet.png").is_file())
 
     @unittest.skipUnless(HAS_CHROME, "needs Chrome")
     def test_render_reports_scene_errors(self):
@@ -125,7 +126,7 @@ class PrismTest(unittest.TestCase):
                           "say": "Me next."},
                          {"video": "clip.mp4", "duration": 1.5}]}
         (self.dir / "story.json").write_text(json.dumps(sb))
-        p = self.z("build", "story.json")
+        p = self.z("build", "story.json", "--keep")
         self.assertEqual(p.returncode, 0, p.stderr)
         info = probe(self.dir / "story.mp4")
         self.assertEqual(info["size"], (160, 90))
@@ -139,13 +140,14 @@ class PrismTest(unittest.TestCase):
         self.assertIn("--pitch 2", voices[1])
         self.assertTrue(any(" music " in f" {l} " and "upbeat" in l for l in log), log)
         self.assertTrue((self.dir / "story.srt").exists() or "captions" in p.stdout)
-        self.assertTrue((self.dir / "story-sheet.png").is_file())
+        self.assertTrue((self.dir / "prism" / "story-sheet.png").is_file())
         # second build: everything cached, no voice or music made
         (self.dir / "audio.log").unlink()
         p = self.z("build", "story.json", "--no-review")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.audio_log(), [])
-        self.assertTrue(probe(self.dir / "story.mp4")["audio"])   # a rebuild replaces its own output
+        self.assertTrue(probe(self.dir / "story-2.mp4")["audio"])   # never overwrites a final video
+        self.assertFalse((self.dir / ".prism" / "story").exists())  # no --keep: cache removed
 
     def test_build_dry_run_and_validation(self):
         (self.dir / "s.json").write_text(json.dumps({"scenes": [{"html": "scene.html", "say": "Hi"}]}))
@@ -181,6 +183,13 @@ class PrismTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("black frames", p.stdout)
         self.assertIn("silent", p.stdout)
+
+    def test_review_ignores_fade_from_black(self):
+        ffmpeg("-f", "lavfi", "-i", "color=c=0x303030:size=160x90:rate=10:duration=3,fade=in:st=0:d=1.4",
+               "-c:v", "mpeg4", self.dir / "fade.mp4")
+        p = self.z("review", "fade.mp4")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("checks: ok", p.stdout)
 
     def test_formats_cover_every_size(self):
         p = self.z("formats")

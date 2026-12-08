@@ -22,7 +22,7 @@ Read `references/director.md` before planning. It covers the hook, pacing, shot 
 
 Each scene is one self-contained HTML file that sets `window.prism = { duration, render(t) }`. Read `references/scenes.md` before writing one: no clocks, seeded randomness, fit the viewport, plus three.js and canvas patterns. Start from `templates/title.html` (2D kinetic title) or `templates/three.html` (three.js with a camera move). To preview a scene fast:
 ```bash
-python3 <script> render scene.html --format shorts --draft -o preview.mp4
+python3 <script> render scene.html --format shorts --draft      # preview goes to the temp dir
 ```
 
 ## 3. Storyboard and build
@@ -50,13 +50,15 @@ python3 <script> build story.json --dry-run   # plan
 python3 <script> build story.json --draft     # half-size preview
 python3 <script> build story.json             # final
 ```
-Builds are cached in `.prism/` next to the storyboard. A rebuild redoes only what changed.
+Final videos go to `~/Prism-Production/` (`PRISM_OUT_DIR`) and never overwrite: a taken name gets `-2`. Drafts and contact sheets go to the temp dir. A build deletes its `.prism/` cache when done; pass `--keep` while iterating, so a rebuild redoes only what changed.
+
+Work in a scratch folder (for example `/tmp/prism-<name>/`) for scenes and the storyboard. Once the user has the final video, delete that folder.
 
 Voices: US `af_heart` `af_bella` `af_nicole` `am_michael` `am_fenrir`, UK `bf_emma` `bm_george` `bm_lewis`, and more with the `af_`/`am_`/`bf_`/`bm_` prefixes. For a child, use a light female voice with `pitch` +2 to +4. For an old man, use `bm_george` with `pitch` -2 and `speed` 0.9. Music moods are `calm` `upbeat` `tense` `dreamy` `epic` `sad` `mystery`, or give a file. Captions are timed to each word, and the spoken word is highlighted. Run `python3 <script> formats` for every transition.
 
 ## 4. Review: required
 
-`render` and `build` finish with a review: a contact sheet `<video>-sheet.png` of 12 frames, plus checks for black frames, silence and clipping. **Open the sheet with Read before telling the user the video is done.** Fix blank or cut-off text, scenes that don't move and anything the review flagged. Re-run the checks with `python3 <script> review video.mp4`.
+`render` and `build` finish with a review: a contact sheet of 12 frames (its path is printed), plus checks for black frames (a short fade at the start or end is not flagged), silence and clipping. **Open the sheet with Read before telling the user the video is done.** Fix blank or cut-off text, scenes that don't move and anything the review flagged. Re-run the checks with `python3 <script> review video.mp4`.
 
 ## 5. Edit existing video
 
@@ -93,5 +95,6 @@ Read the highlight texts yourself. Pick clips that make sense alone and end on a
 | `PRISM_VCODEC` | ffmpeg encoder args, e.g. `-c:v libopenh264 -b:v 12M` | Intel GPU (`h264_vaapi`) if it works, else libx264, libopenh264, mpeg4 |
 | `PRISM_HWENC` | `0` turns off Intel GPU encoding | on |
 | `PRISM_WHISPER` | Whisper model: `tiny` `base` `small` `medium` | `base` |
+| `PRISM_OUT_DIR` | where final videos go | `~/Prism-Production` |
 | `PRISM_MAX_TEMP` | pause rendering above this CPU temperature (°C) | 85 |
 | `PRISM_FRAME_TIMEOUT` | seconds per frame | 120 |

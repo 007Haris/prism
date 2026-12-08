@@ -17,6 +17,7 @@ No API keys, no subscriptions, no Blender. It works with any Claude model (Opus,
 | Reverse engineering | `analyze`: shot rhythm, pace, loudness, palette and hook, plus a storyboard skeleton |
 | Clipping | `highlights` ranks moments in a long video. `cut` trims on word boundaries, reframes to 9:16 and adds captions |
 | Review | A contact sheet of 12 frames plus checks for black frames, silence and clipping |
+| Output | Final videos go to `~/Prism-Production/` (`PRISM_OUT_DIR`); previews, sheets and caches are cleaned up |
 
 Formats: `youtube` 1920x1080, `4k` 3840x2160, `shorts` 1080x1920, `portrait` 1080x1350, `square` 1080x1080, `dci` 4096x2160. Videos can run up to 24 minutes.
 

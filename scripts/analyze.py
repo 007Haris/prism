@@ -290,7 +290,7 @@ def cmd_cut(a):
             start = max(0.0, inside[0]["s"] - 0.14)
             end = min(info["duration"], inside[-1]["e"] + 0.14)
     dur = end - start
-    out = P.unique(Path(a.out or video.with_name(f"{video.stem}-clip-{start:.0f}.mp4")).resolve())
+    out = (P.unique(Path(a.out)) if a.out else P.final_path(f"{video.stem}-clip-{start:.0f}.mp4")).resolve()
     vf = reframe(a.reframe, a.x, *P.FORMATS[a.format]) if a.reframe else "setsar=1"
     vertical = P.FORMATS[a.format][1] > P.FORMATS[a.format][0] if a.reframe else info["height"] > info["width"]
     with tempfile.TemporaryDirectory() as tmp:
