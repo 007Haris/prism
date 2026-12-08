@@ -1,6 +1,6 @@
 ---
 name: prism
-description: Video making and editing with code only, no API keys. Builds videos from code-drawn scenes (canvas, SVG, three.js, CSS) recorded frame by frame in headless Chrome, with a local Kokoro voiceover (a voice per character), generated music by mood, word-timed captions and transitions. Also reverse-engineers a video's style, finds the best clips in a long video and cuts them to vertical with captions. Use when the user asks to "make a video", "make a YouTube Short / TikTok / Reel", "animate this", "make an explainer / promo / intro video", "add a voiceover", "render this three.js scene to mp4", "clip this video", "find the best moments", "make shorts from this video", "copy the style of this video" or "analyze this video".
+description: Video making and editing with code only, no API keys. Builds videos from code-drawn scenes (canvas, SVG, three.js, CSS) recorded frame by frame in headless Chrome, with a local Kokoro voiceover (a voice per character), generated music by mood, word-timed captions and transitions. Also reverse-engineers a video's style, finds the best clips in a long video and cuts them to vertical with captions. Use when the user asks to "make a video", "make a YouTube Short / TikTok / Reel", "animate this", "make an explainer / promo / intro video", "add a voiceover", "render this three.js scene to mp4", "clip this video", "find the best moments", "make shorts from this video", "copy the style of this video", "analyze this video", "make a 3D video", "3D product ad", "rotating 3D showcase", "animate a mechanical object" or "3D explainer".
 ---
 
 # Prism
@@ -8,6 +8,15 @@ description: Video making and editing with code only, no API keys. Builds videos
 Prism makes videos from code. Every scene is an HTML page that draws frame `t` on request. Headless Chrome screenshots each frame and ffmpeg encodes them, so the same scene always gives the same frames. Voice, music, captions and transitions are added at build time. Nothing calls a paid API.
 
 Script: `scripts/prism.py` in this skill's folder (normally `~/.claude/skills/prism/scripts/prism.py`), written `<script>` below. It needs Python 3.8+, `ffmpeg` and Chrome or Chromium. Voice, music and the editing commands use a private env made once by `bash <skill>/scripts/setup.sh` (Kokoro voice, faster-whisper, yt-dlp; about 500 MB, no account). Run `python3 <script> status` first.
+
+## 0. Ask which route
+
+Prism has two routes. Whenever the user asks for a new video, first call AskUserQuestion with these options (skip only if they already named one), and put the time estimate for the requested length in each description:
+- **2D / three.js (fast, default):** code-drawn scenes in headless Chrome. About 5 s of build per second of video for simple scenes, up to about 20 s for heavy three.js with voice and music (a 90 s reel took 29 min).
+- **3D engines, fast render:** Sculta models the parts, BoneDry animates, Jolteon renders. About 15 s per second of video. Glass draws as solid.
+- **3D engines, path-traced:** real glass, refraction and soft shadows. About 80 s per second of video (a 20 s ad is about 30 min). Best only for short hero shots.
+
+Times are for 1080x1920 at 30 fps on a 4-core laptop CPU. Scale by pixels (4K is about 4x) and by fps. If the user picks a 3D route and `python3 <script> status` shows the engines missing, show the install steps it prints; never fake a render.
 
 ## 1. Pin the brief
 
@@ -43,7 +52,9 @@ python3 <script> render scene.html --format shorts --draft      # preview goes t
   ]
 }
 ```
-Each scene has one source: `html`, `video` or `image` (a still with a slow zoom). A scene lasts as long as the longest of its `duration`, its source and its `say` line. The voice comes from the storyboard `voice`, then the speaker's `cast` entry, then the scene's own `voice`. Blend voices with `+`, as in `af_bella+af_nicole`.
+A 3D scene uses `"3d": "part.sculta"` (Sculta model) with optional `"motion": "rig.bd"` (BoneDry clip), `"orbit"` (camera degrees over the scene), `"az"`, `"el"`, `"fov"`, `"fill"` (how much of the frame the object fills, lower it if Jolteon reports clipping), `"lights"`, `"engine"` (`"realtime"` or `"pt"`) and `"spp"` (path-tracer samples, default 32). Read the Sculta, BoneDry and Jolteon SKILL.md files in the engines folder before writing models; don't guess their syntax. The engines run on CPU: the Intel UHD GPU lacks the ray-tracing support Jolteon's GPU backend needs.
+
+Each scene has one source: `html`, `video`, `image` (a still with a slow zoom) or `3d`. A scene lasts as long as the longest of its `duration`, its source and its `say` line. The voice comes from the storyboard `voice`, then the speaker's `cast` entry, then the scene's own `voice`. Blend voices with `+`, as in `af_bella+af_nicole`.
 
 ```bash
 python3 <script> build story.json --dry-run   # plan

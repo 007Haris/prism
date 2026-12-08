@@ -15,6 +15,9 @@ SCRIPT = ROOT / "scripts" / "prism.py"
 HAS_CHROME = any(shutil.which(n) for n in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")) \
     or bool(os.environ.get("PRISM_CHROME"))
 VENV = Path(os.environ.get("PRISM_HOME", Path.home() / ".prism")) / "venv" / "bin" / "python"
+sys.path.insert(0, str(ROOT / "scripts"))
+import render3d  # noqa: E402
+HAS_3D = not render3d.missing()
 HAS_VENV = VENV.exists() and subprocess.run([str(VENV), "-c", "import numpy"], capture_output=True).returncode == 0
 
 # Paints red for t < 0.5, blue after: proves frames come from render(t), not from a clock.
@@ -117,6 +120,16 @@ class PrismTest(unittest.TestCase):
         self.assertIn("boom at 0", p.stderr)
 
     @unittest.skipUnless(HAS_CHROME, "needs Chrome")
+    def test_html_scene_not_cut_to_voice(self):
+        # the page animates for 3 s, the voice line is ~1.9 s: the scene must keep all 3 s
+        (self.dir / "long.html").write_text(SCENE.replace("duration: 1,", "duration: 3,"))
+        sb = {"size": "160x90", "fps": 10, "captions": False, "scenes": [{"html": "long.html", "say": "Hi."}]}
+        (self.dir / "l.json").write_text(json.dumps(sb))
+        p = self.z("build", "l.json", "--no-review")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = next(Path(self.dir / "prism").glob("l*.mp4"), None) or next(self.dir.rglob("l.mp4"))
+        self.assertAlmostEqual(probe(out)["duration"], 3.0, delta=0.3)
+
     def test_build_full_pipeline_and_cache(self):
         sb = {"size": "160x90", "fps": 10, "music": "upbeat", "captions": True, "transition_duration": 0.3,
               "voice": {"name": "bm_george", "speed": 1.1},
@@ -165,6 +178,20 @@ class PrismTest(unittest.TestCase):
             (self.dir / "bad.json").write_text(json.dumps(sb))
             p = self.z("build", "bad.json", "--dry-run")
             self.assertEqual(p.returncode, 2, (sb, p.stdout, p.stderr))
+
+    @unittest.skipUnless(HAS_3D, "needs the wrong-nebula 3D engines")
+    def test_3d_scene_renders_real_frames(self):
+        for f in ("hinge.sculta", "hinge.bd"):
+            shutil.copy(ROOT / "tests" / "fixtures" / f, self.dir / f)
+        (self.dir / "h.json").write_text(json.dumps({"format": "square", "fps": 12, "voice": False, "captions": False,
+            "scenes": [{"3d": "hinge.sculta", "motion": "hinge.bd", "duration": 1, "orbit": 60}]}))
+        p = self.z("build", "h.json", "--draft")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = next(self.dir.rglob("h*.mp4"))
+        meta = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height,nb_frames",
+                                          "-of", "json", str(out)], capture_output=True, text=True).stdout)["streams"][0]
+        self.assertEqual(meta["width"], meta["height"])
+        self.assertEqual(int(meta["nb_frames"]), 6)  # draft halves fps
 
     def test_voice_and_music_commands(self):
         p = self.z("voice", "Hi.", "-o", "v.wav", "--voice", "af_bella+af_nicole", "--speed", "1.1", "--pitch", "-1")

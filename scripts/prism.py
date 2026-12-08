@@ -404,7 +404,7 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
 
-def render_html(scene, out, w, h, fps, duration=None):
+def render_html(scene, out, w, h, fps, duration=None, at_least=0.0):
     """Render an HTML scene that defines window.prism.render(t). Returns the duration rendered."""
     scene = Path(scene).resolve()
     if not scene.is_file():
@@ -425,7 +425,8 @@ def render_html(scene, out, w, h, fps, duration=None):
                 die(f"{scene.name} never defined window.prism.render(t) within 60s{chrome.page_errors()}")
             time.sleep(0.2)
         chrome.eval("Promise.resolve(window.prism.ready).then(() => document.fonts.ready).then(() => true)")
-        dur = duration or chrome.eval("Number(window.prism.duration) || 0")
+        # a scene never ends before its own animation does, or before its voice line (at_least)
+        dur = duration or max(at_least, chrome.eval("Number(window.prism.duration) || 0"))
         if not dur or dur <= 0:
             die(f"{scene.name}: no duration; pass --duration or set window.prism.duration", 2)
         frames = max(1, round(dur * fps))
@@ -720,10 +721,36 @@ def cmd_music(a):
 
 
 def scene_kind(s, i):
-    kinds = [k for k in ("html", "video", "image") if k in s]
+    kinds = [k for k in ("html", "video", "image", "3d") if k in s]
     if len(kinds) != 1:
-        die(f"scene {i + 1}: needs exactly one of html, video, image (got {kinds or 'none'})", 2)
+        die(f"scene {i + 1}: needs exactly one of html, video, image, 3d (got {kinds or 'none'})", 2)
     return kinds[0]
+
+
+def scene_3d(s, root, out, w, h, fps, dur):
+    """Render a 3D scene (Sculta -> Hullyeah -> BoneDry -> Jolteon) to frames, check them, encode them to `out`."""
+    import render3d
+    frames = out.with_name(out.stem + "-frames")
+    n = render3d.render(s, root, frames, w, h, fps, dur, note, cool_down)
+    pngs = sorted(frames.glob("f-*.png"))
+    if len(pngs) != n:
+        die(f"3d: expected {n} frames, found {len(pngs)} in {frames}")
+    for p in (pngs[0], pngs[-1]):
+        size = probe(p)
+        if (size["width"], size["height"]) != (w, h):
+            die(f"3d: {p.name} is {size['width']}x{size['height']}, expected {w}x{h}")
+    ff("-framerate", fps, "-i", frames / "f-%05d.png", "-frames:v", n, *scene_enc(), out)
+    got = round(probe(out)["duration"] * fps)
+    if abs(got - n) > 1:
+        die(f"3d: encoded {got} frames, expected {n}")
+    log = subprocess.run([need("ffmpeg"), "-hide_banner", "-i", str(out), "-vf", "blackdetect=d=0.2:pix_th=0.04",
+                          "-an", "-f", "null", "-"], capture_output=True, text=True).stderr
+    black = re.findall(r"black_start:(\S+) black_end:(\S+)", log)
+    if black:
+        out.unlink()
+        die(f"3d: black frames at {', '.join(f'{a}-{b}s' for a, b in black)}; check the camera, lights and materials "
+            f"(frames kept in {frames})")
+    shutil.rmtree(frames)
 
 
 def cmd_build(a):
@@ -740,8 +767,14 @@ def cmd_build(a):
     scenes = sb.get("scenes") or die("storyboard has no scenes", 2)
     kinds = [scene_kind(s, i) for i, s in enumerate(scenes)]
     for s, k in zip(scenes, kinds):
-        if not (root / s[k]).is_file():
-            die(f"missing file: {root / s[k]}", 2)
+        for f in (s[k], s.get("motion")) if k == "3d" else (s[k],):
+            if f and not (root / f).is_file():
+                die(f"missing file: {root / f}", 2)
+    if "3d" in kinds:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import render3d
+        render3d.ready_or_die(die)
+    for s in scenes:
         if s.get("transition", "fade") not in TRANSITIONS + ["none"]:
             die(f"unknown transition '{s['transition']}'. Use one of: {', '.join(TRANSITIONS)}", 2)
     voice_cfg = sb.get("voice", {})
@@ -790,12 +823,18 @@ def cmd_build(a):
         need_d = vdur + 0.4 if voice else 0.0
         want = s.get("duration")
         if kind == "html":
-            d = max(want or 0, need_d) or None
-            raw = work / f"html-{digest(root / s['html'], d, w, h, fps)}.mp4"
+            d = max(want, need_d) if want else None
+            raw = work / f"html-{digest(root / s['html'], d, need_d, w, h, fps)}.mp4"
             if not raw.exists():
-                render_html(root / s["html"], raw, w, h, fps, d)
+                render_html(root / s["html"], raw, w, h, fps, d, need_d)
         elif kind == "video":
             raw = root / s["video"]
+        elif kind == "3d":
+            d = max(want or 6, need_d)
+            look = {k: s.get(k) for k in ("orbit", "az", "el", "fov", "fill", "engine", "lights", "spp", "strict", "condition")}
+            raw = work / f"3d-{digest(Path(__file__).with_name('render3d.py'), root / s['3d'], s.get('motion') and root / s['motion'], look, d, w, h, fps)}.mp4"
+            if not raw.exists():
+                scene_3d(s, root, raw, w, h, fps, d)
         else:
             d = max(want or 4, need_d)
             raw = work / f"image-{digest(root / s['image'], d, w, h, fps, s.get('zoom', True))}.mp4"
@@ -864,6 +903,10 @@ def cmd_status(a):
         print(f"video encoder: {vcodec()[1]}" + (" (Intel GPU)" if vcodec()[1] == "h264_vaapi" else ""))
         print(f"captions (libass): {'yes' if ff_has('filters', 'subtitles') else 'no, .srt only'}")
     print(f"voice + music: {'ready (local Kokoro)' if voice_ready() else 'not set up (run bash ' + str(AUDIO.with_name('setup.sh')) + ')'}")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import render3d
+    gone = render3d.missing()
+    print(f"3d engines ({render3d.REPOS}): " + ("ready" if not gone else "missing " + ", ".join(gone) + "\n" + render3d.INSTALL))
 
 
 def cmd_formats(a):
