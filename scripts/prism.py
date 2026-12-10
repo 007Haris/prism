@@ -38,6 +38,9 @@ TRANSITIONS = ["fade", "dissolve", "wipeleft", "wiperight", "slideleft", "slideu
                "radial", "smoothleft", "zoomin", "fadeblack", "fadewhite"]
 MOODS = ["calm", "upbeat", "tense", "dreamy", "epic", "sad", "mystery"]
 AUDIO = Path(__file__).resolve().with_name("audio.py")
+LIB = Path(__file__).resolve().parent.parent / "lib"          # served to scenes as /_prism/
+ROUTES = ["2d", "three", "sculpta", "sculpta-pt"]
+CAPTION_STYLES = ["punch", "karaoke", "statement", "minimal"]
 PRISM_HOME = Path(os.environ.get("PRISM_HOME", Path.home() / ".prism"))
 # Final videos land here; previews, contact sheets and caches go to the temp dir.
 OUT_DIR = Path(os.environ.get("PRISM_OUT_DIR", Path.home() / "Prism-Production"))
@@ -440,9 +443,19 @@ class QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def translate_path(self, path):
+        """/_prism/ is the skill's lib/ (bundled three.js, captions.js), so scenes work offline."""
+        p = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
+        if p.startswith("/_prism/"):
+            target = (LIB / p[len("/_prism/"):]).resolve()
+            return str(target) if target.is_relative_to(LIB) else str(LIB / "_nope_")
+        return super().translate_path(path)
 
-def render_html(scene, out, w, h, fps, duration=None, at_least=0.0):
-    """Render an HTML scene that defines window.prism.render(t). Returns the duration rendered."""
+
+def render_html(scene, out, w, h, fps, duration=None, at_least=0.0, cap=None, route=None):
+    """Render an HTML scene that defines window.prism.render(t). Returns the duration rendered.
+    cap: the scene's caption words and style, handed to lib/captions.js in the URL. A 2D scene that doesn't
+    draw them gets the caption overlay; a three.js scene must draw them itself (captionPlane)."""
     scene = Path(scene).resolve()
     if not scene.is_file():
         die(f"no such scene: {scene}", 2)
@@ -455,7 +468,7 @@ def render_html(scene, out, w, h, fps, duration=None, at_least=0.0):
         chrome.errors = []
         chrome.eval("window.prism = undefined")   # so the wait below can't see the previous scene's page
         chrome.call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
-        q = urllib.parse.urlencode({"w": w, "h": h, "fps": fps})
+        q = urllib.parse.urlencode({"w": w, "h": h, "fps": fps, **({"cap": json.dumps(cap)} if cap else {})})
         chrome.call("Page.navigate", url=f"http://127.0.0.1:{srv.server_port}/{urllib.parse.quote(scene.name)}?{q}")
         deadline = time.time() + 60
         while not chrome.eval("document.readyState === 'complete' && typeof (window.prism || {}).render === 'function'"):
@@ -463,6 +476,12 @@ def render_html(scene, out, w, h, fps, duration=None, at_least=0.0):
                 die(f"{scene.name} never defined window.prism.render(t) within 60s{chrome.page_errors()}")
             time.sleep(0.2)
         chrome.eval("Promise.resolve(window.prism.ready).then(() => document.fonts.ready).then(() => true)")
+        if cap and not chrome.eval("!!globalThis.__prismCaptions"):
+            if route == "three":
+                die(f"{scene.name}: a three.js scene draws its own captions; use captionPlane from /_prism/captions.js "
+                    "(see templates/three.html)", 2)
+            chrome.eval("import('/_prism/captions.js').then(m => { const o = m.overlay(), r = window.prism.render;"
+                        " window.prism.render = t => Promise.resolve(r(t)).then(() => o.render(t)); return true; })")
         # a scene never ends before its own animation does, or before its voice line (at_least)
         dur = duration or max(at_least, chrome.eval("Number(window.prism.duration) || 0"))
         if not dur or dur <= 0:
@@ -606,9 +625,10 @@ def normalize(src, out, w, h, fps, dur, voice=None, keep=1.0, info=None):
        "-map", "[a]", "-t", f"{dur:.3f}", *vargs, *AENC, out)
 
 
-def assemble(parts, durs, kinds, T, out, work, ass=None, music=None, music_volume=0.15):
-    """Join the scenes, burn the captions and mix the music in one encode. Crossfade of T into each scene,
-    a hard cut where its transition is "none"; music loops, ducks under the voice and fades out."""
+def assemble(parts, durs, kinds, T, out, work, ass=None, music=None, music_volume=0.15, sfx=None):
+    """Join the scenes, burn the captions and mix the music and effects in one encode. Crossfade of T into each
+    scene, a hard cut where its transition is "none"; music loops, ducks under the voice and fades out;
+    sfx is a whole-length effects/ambience track laid on top."""
     inputs = [x for p in parts for x in ("-i", Path(p).resolve())]
     fc, v, a, end = [], "[0:v]", "[0:a]", durs[0]
     for i in range(1, len(parts)):
@@ -619,7 +639,7 @@ def assemble(parts, durs, kinds, T, out, work, ass=None, music=None, music_volum
         else:
             fc.append(f"{v}{a}[{i}:v][{i}:a]concat=n=2:v=1:a=1[v{i}][a{i}]")
         v, a, end = f"[v{i}]", f"[a{i}]", end + durs[i] - t
-    if not fc and not ass and not music:
+    if not fc and not ass and not music and not sfx:
         shutil.copyfile(parts[0], out)
         return
     if ass:
@@ -633,6 +653,12 @@ def assemble(parts, durs, kinds, T, out, work, ass=None, music=None, music_volum
         fc.append("[m][sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[md]")
         fc.append("[am0][md]amix=inputs=2:duration=first:normalize=0[am]")
         a = "[am]"
+    if sfx:
+        n = len(parts) + (1 if music else 0)   # input index of the effects track
+        inputs += ["-i", Path(sfx).resolve()]
+        fc.append(f"[{n}:a]aresample=48000,aformat=channel_layouts=stereo[fx]")
+        fc.append(f"{a}[fx]amix=inputs=2:duration=first:normalize=0[ax]")
+        a = "[ax]"
     # a single scene without captions keeps its video stream as is
     vargs = ["-c:v", "copy"] if v == "[0:v]" else venc()
     ff(*inputs, "-filter_complex", ";".join(fc), "-map", v.strip("[]") if v == "[0:v]" else v,
@@ -642,6 +668,22 @@ def assemble(parts, durs, kinds, T, out, work, ass=None, music=None, music_volum
 def fade_len(kind, T):
     """Length of the crossfade into a scene: T, or 0 (a hard cut) for "none"."""
     return T if T > 0 and kind != "none" else 0.0
+
+
+def spoken_words(say, timed, span):
+    """The caption words of a `say` line: [{w, s, e, em}] in seconds from the scene start. Word times come from
+    the voice (timed); without a voice the words are spread over span by length. *Starred* words get em: true."""
+    em = {re.sub(r"\W", "", x).lower() for x in re.findall(r"\*([^*]+)\*", say) for x in x.split()}
+    text = re.sub(r"\[pause\s*[\d.]+\]", " ", say).replace("*", "")
+    if not timed:
+        toks = text.split()
+        total = sum(len(t) + 1 for t in toks) or 1
+        t, timed = 0.0, []
+        for tok in toks:
+            d = span * (len(tok) + 1) / total
+            timed.append({"w": tok, "s": round(t, 3), "e": round(t + d, 3)})
+            t += d
+    return [{**x, "em": re.sub(r"\W", "", x["w"]).lower() in em} for x in timed]
 
 
 def chunk_words(text, size):
@@ -676,45 +718,111 @@ def word_chunks(words, size):
     return out
 
 
-def captions(cues, w, h, ass_path, srt_path, font="Sans", vertical=False):
-    """cues: (start, span, text, words). With word times (from the voice), the spoken word is highlighted;
-    otherwise text is split into short chunks timed by length across the span."""
-    size = round(h * (0.045 if vertical else 0.055))
-    margin_v = round(h * (0.28 if vertical else 0.07))
-    pop = r"{\fscx85\fscy85\t(0,90,\fscx100\fscy100)}" if vertical else ""
+def ass_colour(hexc, alpha=0):
+    """#RRGGBB -> ASS &HAABBGGRR."""
+    hexc = hexc.lstrip("#")
+    return f"&H{alpha:02X}{hexc[4:6]}{hexc[2:4]}{hexc[0:2]}".upper()
+
+
+@lru_cache(None)
+def caption_font():
+    """Montserrat when it's installed (the look the caption styles are tuned for), else the system sans."""
+    try:
+        fams = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return "Sans"
+    return "Montserrat" if "Montserrat" in fams else "Sans"
+
+
+# per style: words per group (vertical, wide), size (share of height), alignment/margin (share of height from the
+# bottom; 5 = centred), bold, upper case. Mirrors lib/captions.js so every route's captions look related.
+ASS_STYLES = {
+    "punch":     dict(n=(3, 4), size=(0.052, 0.068), margin=(0.30, 0.18), align=2, bold=True, upper=True),
+    "karaoke":   dict(n=(5, 7), size=(0.040, 0.050), margin=(0.22, 0.11), align=2, bold=True, upper=False),
+    "statement": dict(n=(3, 4), size=(0.080, 0.100), margin=(0.0, 0.0), align=5, bold=True, upper=True),
+    "minimal":   dict(n=(6, 9), size=(0.030, 0.038), margin=(0.16, 0.10), align=2, bold=False, upper=False),
+}
+
+
+def captions(cues, w, h, ass_path, srt_path, font=None, vertical=False, style="punch", accent="#FFD23F"):
+    """cues: (start, span, text, words). Burned-in captions for the Sculpta routes (an overlay, by the user's
+    choice). With word times the spoken word is accented as it is said; words with em: true always are.
+    Without word times the text is split into short groups timed by length across the span."""
+    st = ASS_STYLES.get(style, ASS_STYLES["punch"])
+    k = 0 if vertical else 1
+    size = round(h * st["size"][k])
+    font = font or caption_font()
+    acc, white = ass_colour(accent), ass_colour("#FFFFFF")
+    esc = lambda x: x.replace("{", "(").replace("}", ")").replace("\\", "/")
+    up = (lambda x: x.upper()) if st["upper"] else (lambda x: x)
     events, srt = [], []
-    hi = r"{\c&H00E0FF&}"   # active word in #FFE000
+
+    def line(chunk, j):
+        """The group's text with word j being spoken (j = -1: none yet)."""
+        out = []
+        for i, c in enumerate(chunk):
+            x = esc(up(c["w"]))
+            hot = i == j or c.get("em")
+            if style == "punch":
+                big = 112 if i == j else (108 if c.get("em") else 100)
+                x = (f"{{\\c{acc}\\fscx{big}\\fscy{big}}}{x}{{\\c{white}\\fscx100\\fscy100}}" if hot else x)
+            elif style == "karaoke":
+                x = (f"{{\\c{acc}}}{x}{{\\c{white}}}" if i == j else x) if i <= j else f"{{\\alpha&H90&}}{x}{{\\alpha&H00&}}"
+            elif style == "statement":
+                if i > j:
+                    x = f"{{\\alpha&HFF&}}{x}{{\\alpha&H00&}}"           # holds its place, unseen until said
+                elif i == j:
+                    x = f"{{\\alpha&HFF&\\t(0,160,\\alpha&H00&)}}" + (f"{{\\c{acc}}}{x}{{\\c{white}}}" if c.get("em") else x)
+                elif c.get("em"):
+                    x = f"{{\\c{acc}}}{x}{{\\c{white}}}"
+            elif hot and c.get("em"):
+                x = f"{{\\c{acc}}}{x}{{\\c{white}}}"
+            out.append(x)
+        return " ".join(out)
+
     for start, span, text, words in cues:
         if words:
-            chunks = word_chunks(words, 3 if vertical else 6)
+            chunks = word_chunks(words, st["n"][k])
             for n, chunk in enumerate(chunks):
-                clean = [c["w"].replace("{", "(").replace("}", ")").replace("\\", "/") for c in chunk]
                 nxt = chunks[n + 1][0]["s"] if n + 1 < len(chunks) else float("inf")
-                for j, c in enumerate(chunk):
-                    end = chunk[j + 1]["s"] if j + 1 < len(chunk) else min(c["e"] + 0.15, nxt)
-                    line = " ".join(hi + x + r"{\c&HFFFFFF&}" if k == j else x for k, x in enumerate(clean))
-                    events.append(f"Dialogue: 0,{ts(start + c['s'])},{ts(start + end)},Default,,0,0,0,,"
-                                  f"{pop if j == 0 else ''}{line}")
-                srt.append(f"{len(srt) + 1}\n{ts(start + chunk[0]['s'], True)} --> "
-                           f"{ts(start + min(chunk[-1]['e'] + 0.15, nxt), True)}\n{' '.join(clean)}\n")
+                g0, g1 = chunk[0]["s"], min(chunk[-1]["e"] + 0.3, nxt)
+                if style == "minimal":                     # one quiet event per group, faded
+                    events.append(f"Dialogue: 0,{ts(start + g0)},{ts(start + g1)},Default,,0,0,0,,"
+                                  f"{{\\fad(150,150)}}{line(chunk, -1)}")
+                else:
+                    for j, c in enumerate(chunk):
+                        end = chunk[j + 1]["s"] if j + 1 < len(chunk) else g1
+                        pop = (r"{\fscx82\fscy82\t(0,140,\fscx100\fscy100)}" if style == "punch" and j == 0 else "")
+                        events.append(f"Dialogue: 0,{ts(start + c['s'])},{ts(start + end)},Default,,0,0,0,,"
+                                      f"{pop}{line(chunk, j)}")
+                srt.append(f"{len(srt) + 1}\n{ts(start + g0, True)} --> {ts(start + g1, True)}\n"
+                           f"{' '.join(c['w'] for c in chunk)}\n")
             continue
-        parts = chunk_words(text, 3 if vertical else 7)
+        parts = chunk_words(text, st["n"][k])
         total = sum(len(p) + 4 for p in parts) or 1
         t = start
         for p in parts:
             d = span * (len(p) + 4) / total
-            clean = p.replace("{", "(").replace("}", ")").replace("\\", "/")
-            events.append(f"Dialogue: 0,{ts(t)},{ts(t + d)},Default,,0,0,0,,{pop}{clean}")
+            events.append(f"Dialogue: 0,{ts(t)},{ts(t + d)},Default,,0,0,0,,{{\\fad(120,120)}}{esc(up(p))}")
             srt.append(f"{len(srt) + 1}\n{ts(t, True)} --> {ts(t + d, True)}\n{p}\n")
             t += d
+    if style == "karaoke":     # an opaque soft box behind the line: BorderStyle 3, box colour = OutlineColour
+        border, outline, shadow, back = 3, round(size * 0.35), 0, "&H64000000"
+        outc = "&H64000000"
+    else:
+        border, outline, shadow, back = 1, max(2, round(size * (0.09 if style == "punch" else 0.05))), \
+            max(1, round(size * 0.06)), "&H96000000"
+        outc = "&H00000000" if style == "punch" else "&H80000000"
+    margin = round(h * st["margin"][k])
     ass_path.write_text(
         "[Script Info]\nScriptType: v4.00+\n"
         f"PlayResX: {w}\nPlayResY: {h}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
         "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
         "MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{font},{size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,"
-        f"{max(2, size // 14)},1,2,{round(w * 0.06)},{round(w * 0.06)},{margin_v},1\n\n"
+        f"Style: Default,{font},{size},{white},&H000000FF,{outc},{back},{-1 if st['bold'] else 0},0,0,0,100,100,"
+        f"{round(size * 0.04) if style == 'minimal' else 0},0,{border},{outline},{shadow},{st['align']},"
+        f"{round(w * 0.08)},{round(w * 0.08)},{margin},1\n\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         + "\n".join(events) + "\n")
     srt_path.write_text("\n".join(srt))
@@ -776,6 +884,7 @@ def review(video, frames=12):
     if info["audio"] and (not peak or peak[1] == "-inf" or float(peak[1]) < -50):
         problems.append("audio track is silent")
     print("checks: " + ("ok" if not problems else "; ".join(problems)))
+    return problems
     return sheet
 
 
@@ -854,6 +963,18 @@ def cmd_build(a):
         for f in (s[k], s.get("motion")) if k == "3d" else (s[k],):
             if f and not (root / f).is_file():
                 die(f"missing file: {root / f}", 2)
+    # one production route per video, so every scene shares one visual language (clips and stills fit any route)
+    route = sb.get("route") or ("sculpta" if "3d" in kinds else "2d")
+    if route not in ROUTES:
+        die(f"unknown route '{route}'. Use one of: {', '.join(ROUTES)}", 2)
+    for i, k in enumerate(kinds):
+        if k == "3d" and route not in ("sculpta", "sculpta-pt"):
+            die(f"scene {i + 1}: a 3d (Sculpta) scene needs route sculpta or sculpta-pt, not {route}", 2)
+        if k == "html" and route.startswith("sculpta"):
+            die(f"scene {i + 1}: an html scene does not belong in a {route} video; model it in Sculpta", 2)
+    cap_style = sb.get("caption_style", "punch")
+    if cap_style not in CAPTION_STYLES:
+        die(f"unknown caption_style '{cap_style}'. Use one of: {', '.join(CAPTION_STYLES)}", 2)
     if "3d" in kinds:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import render3d
@@ -879,13 +1000,13 @@ def cmd_build(a):
     work.mkdir(parents=True, exist_ok=True)
     out = root / a.out if a.out else final_path(sb.get("output") or f"{sb_path.stem}.mp4", a.draft)
 
-    plan = (f"plan: {len(scenes)} scenes, {w}x{h} @ {fps} fps, voice={'on' if want_voice else 'off'}, "
+    plan = (f"plan: {len(scenes)} scenes, route={route}, {w}x{h} @ {fps} fps, voice={'on' if want_voice else 'off'}, "
             f"captions={'on' if sb.get('captions', True) else 'off'}, music={sb.get('music') or 'none'}, out={out}")
     if a.dry_run:
         print(plan)
         return
     T = float(sb.get("transition_duration", 0.5))
-    parts, durs, trans, cues = [], [], [], []
+    parts, durs, trans, cues, sfx_jobs = [], [], [], [], []
 
     def voice_file(s):
         """Cached voice file for a scene's `say` line and its settings, or (None, None).
@@ -921,16 +1042,26 @@ def cmd_build(a):
         tail = fade_len(scenes[i + 1].get("transition", default_tr), T) if i + 1 < len(scenes) else 0.0
         need_d = vdur + 0.4 + tail if voice else 0.0
         want = s.get("duration")
+        say_words = None
+        if s.get("say") and sb.get("captions", True):
+            wf = voice.with_suffix(".words.json") if voice else None
+            say_words = spoken_words(s["say"], json.loads(wf.read_text()) if wf and wf.exists() else None,
+                                     vdur or want or max(2.0, 0.4 * len(s["say"].split())))
+        # 2D and three.js scenes draw their own captions with lib/captions.js; the rest get burned-in ones
+        cap = ({"words": say_words, "style": s.get("caption_style", cap_style), **sb.get("caption", {})}
+               if kind == "html" and say_words else None)
         if kind == "html":
             d = max(want, need_d) if want else None
-            raw = work / f"html-{digest(root / s['html'], assets(root / s['html'], sb_path), d, need_d, w, h, fps)}.mp4"
+            raw = work / f"html-{digest(root / s['html'], assets(root / s['html'], sb_path), d, need_d, w, h, fps, cap, route, LIB / 'captions.js')}.mp4"
             if not raw.exists():
-                render_html(root / s["html"], raw, w, h, fps, d, need_d)
+                render_html(root / s["html"], raw, w, h, fps, d, need_d, cap=cap, route=route)
         elif kind == "video":
             raw = root / s["video"]
         elif kind == "3d":
             d = max(want or 6, need_d)
             look = {k: s.get(k) for k in ("orbit", "az", "el", "fov", "fill", "engine", "lights", "spp", "strict", "condition")}
+            look["engine"] = look["engine"] or ("pt" if route == "sculpta-pt" else "realtime")
+            s = {**s, "engine": look["engine"]}
             raw = work / f"3d-{digest(Path(__file__).with_name('render3d.py'), root / s['3d'], s.get('motion') and root / s['motion'], look, d, w, h, fps)}.mp4"
             if not raw.exists():
                 scene_3d(s, root, raw, w, h, fps, d)
@@ -948,9 +1079,10 @@ def cmd_build(a):
         parts.append(norm)
         durs.append(dur)
         trans.append(s.get("transition", default_tr))
-        if s.get("say") and (sb.get("captions", True)):
-            wf = voice.with_suffix(".words.json") if voice else None
-            cues.append([i, vdur or dur, s["say"], json.loads(wf.read_text()) if wf and wf.exists() else None])
+        if say_words and not cap:
+            cues.append([i, dur, s["say"], say_words])
+        for e in s.get("sfx", []):   # effects are timed from the scene start
+            sfx_jobs.append((i, e))
     T = min(T, min(durs) / 2)
     starts = [0.0]
     for i in range(1, len(durs)):
@@ -960,27 +1092,43 @@ def cmd_build(a):
     if cues:
         ass = work / "captions.ass"
         captions([(starts[i] + 0.05, span, text, wd) for i, span, text, wd in cues], w, h, ass, out.with_suffix(".srt"),
-                 sb.get("captions_font", "Sans"), vertical)
+                 sb.get("captions_font"), vertical, cap_style, sb.get("caption", {}).get("accent", "#FFD23F"))
         if not ff_has("filters", "subtitles"):
             warn(f"this ffmpeg has no subtitles filter (libass): captions saved to {out.with_suffix('.srt')} only")
             ass = None
-    music = root / sb["music"] if sb.get("music") else None
+    music = root / sb["music"] if sb.get("music") not in (None, "", "none", False) else None
     if music and not music.is_file() and sb["music"] in MOODS:
         seed = int(sb.get("music_seed", 1))
-        music = work / f"music-{digest(sb['music'], seed, round(total, 2))}.wav"
+        arc = sb.get("music_arc")   # "time:energy,...": the score builds with the story instead of sitting flat
+        music = work / f"music-{digest(sb['music'], seed, round(total, 2), arc, AUDIO)}.wav"
         if not music.exists():
             tmp = work / (music.stem + ".part.wav")
-            audio("music", "-o", tmp, "--mood", sb["music"], "--duration", f"{total:.2f}", "--seed", seed)
+            audio("music", "-o", tmp, "--mood", sb["music"], "--duration", f"{total:.2f}", "--seed", seed,
+                  *(["--arc", arc] if arc else []))
             tmp.replace(music)
     if music and not music.is_file():
         die(f"missing file: {music} (or use a mood: {', '.join(MOODS)})", 2)
+    sfx = None
+    if sfx_jobs or sb.get("ambience"):
+        jobs = [{**e, "at": round(starts[i] + float(e.get("at", 0)), 3)} for i, e in sfx_jobs]
+        sfx = work / f"sfx-{digest(jobs, sb.get('ambience'), round(total, 2), AUDIO)}.wav"
+        if not sfx.exists():
+            jf, tmp = work / "sfx.json", work / (sfx.stem + ".part.wav")
+            jf.write_text(json.dumps(jobs))
+            audio("sfx", jf, "-o", tmp, "--duration", f"{total:.2f}",
+                  *(["--ambience", sb["ambience"], "--ambience-gain", sb.get("ambience_gain", 0.12)]
+                    if sb.get("ambience") else []))
+            tmp.replace(sfx)
     tmp_out = out.with_name(out.stem + ".part.mp4")
-    assemble(parts, durs, trans, T, tmp_out, work, ass, music, float(sb.get("music_volume", 0.15)))
+    assemble(parts, durs, trans, T, tmp_out, work, ass, music, float(sb.get("music_volume", 0.15)), sfx)
     tmp_out.replace(out)
     print(out.resolve())
-    if not a.no_review:
-        review(out)
-    if not (a.keep or a.draft):
+    problems = review(out) if not a.no_review else []
+    if not (want_voice or music or sfx or any(k == "video" for k in kinds)):
+        problems = [p for p in problems if p != "audio track is silent"]   # silent by design
+    if problems:   # keep the scene cache so a fix only re-renders what changed
+        print(f"kept {work} for troubleshooting; it is deleted after a clean build")
+    elif not (a.keep or a.draft):
         shutil.rmtree(work, ignore_errors=True)  # cache is only for rebuilds; --keep holds it
 
 

@@ -10,66 +10,83 @@ Prism makes videos from code. Every scene is an HTML page that draws frame `t` o
 Script: `scripts/prism.py` in this skill's folder (normally `~/.claude/skills/prism/scripts/prism.py`), written `<script>` below. It needs Python 3.8+, `ffmpeg` and Chrome or Chromium. Voice, music and the editing commands use a private env made once by `bash <skill>/scripts/setup.sh` (Kokoro voice, faster-whisper, yt-dlp; about 500 MB, no account). Run `python3 <script> status` first.
 
 ## 0. Ask before building (always)
-Ask on every video request, including remakes and "the same video again": never reuse earlier answers without asking. Show the last choice as "(last time)" in the options.
 
-Whenever the user asks for a new video, even with a full script, ask before building anything. Use AskUserQuestion in two rounds, up to 4 questions per round. Skip a question only if the user already answered it. Read the script first so you can suggest options that fit it, and put the best fit first with "(Recommended)".
+Every video request, remakes included, starts with questions. Never reuse earlier answers without asking; offer the last choice as "(last time)".
+Use what the user already said (format, length, script, voice) and skip those questions. Ask only what changes the result; decide the rest and say what you assumed.
 
-**Round 1**
-1. **Route.** Give each option the estimated build time for this video's length. Use the rates below and scale them by pixels and fps (see the note after this list).
-   - **2D / three.js (fast):** code-drawn scenes in headless Chrome. About 5 s of build time per second of video for simple scenes, up to about 20 s for heavy three.js with voice and music. A 90 s reel took 29 min.
-   - **3D engines, fast render:** Sculta models the parts, BoneDry animates them and Jolteon renders. About 15 s per second of video. Glass draws as solid. Objects and machines only, no characters.
-   - **3D engines, path-traced:** real glass, refraction and soft shadows. About 80 s per second of video, so a 20 s ad takes about 30 min. Best for short hero shots only.
-2. **Shape:** 9:16 portrait (Shorts/Reels/TikTok), 16:9 horizontal (YouTube), 1:1 square, 4:5 feed portrait.
-3. **Resolution:** 720p (fastest), 1080p (standard), 1440p, 4K (about 4x the time of 1080p). Write the result as a storyboard `"size"` (short side x the shape). For example, 9:16 at 1080p is `"size": "1080x1920"`, 16:9 at 4K is `"3840x2160"` and 4:5 at 1080p is `"1080x1350"`. Width and height must be even.
-4. **Style family**, then pick the style itself in round 2:
-   - **Story & characters:** 1 Deep Dive 3D, 2 Night File 3D, 3 Inside Out, 4 Stick Story, 6 Tall Tale 3D / Cartoon-3D, 11 Storytime stick/cartoon, 25 Anime look.
-   - **Explainer & data:** 7 3Blue1Brown math, 8 Kurzgesagt flat, 9 Vox collage, 10 Whiteboard RSA, 12 Kinetic typography / infographic, 13 Finance chart / keynote UI, 24 Minimal graphics.
-   - **Handmade & history:** 5 Paper Atlas, 14 Clay/plasticine, 15 Felt stop-motion, 16 Paper diorama, 17 Chalk blueprint, 22 Art-movement recipes, 26 Documentary map / archive collage.
-   - **Bold & product:** 18 Neon outline type, 19 Isometric card flight, 20 Glitch/VHS/retro, 21 Aurora gradient / glass product, 23 vidtsx presets, 27 Light-leak cinema / monochrome magazine.
-   
-   Put the full list for each family in its option description. The numbers match section 4 of `references/director.md`. For a 3D-engine route, still ask for a style: it sets the palette, lights and camera.
+**Round 1: brief + route.** In one AskUserQuestion (up to 4 questions):
+- **Route**: the four production routes below, each with its estimated build time *for this video* (scale the rates by length, pixels and fps). Put "(Recommended)" on the best one and give the reason in its description: why it suits, what it looks like, what is better elsewhere, and any limit.
+- **Shape**: 9:16 portrait (Reels/TikTok/Shorts), 16:9 horizontal (YouTube), 1:1 square, 4:5 feed portrait.
+- **Resolution**: 720p (fastest), 1080p (standard), 1440p, 4K (about 4x the time of 1080p).
+- **Purpose + audience** if not clear from the request (ad, explainer, story, documentary, social hook), with platform and call to action.
 
-Round 1 time note: the rates are for 1080x1920 at 30 fps on a 4-core laptop CPU. Scale them by pixel count (720p about 0.45x, 1440p about 1.8x, 4K about 4x) and by fps.
+| Route | Engine | Use it for | Build time (1080x1920 at 30 fps, 4-core laptop) |
+|---|---|---|---|
+| **1. 2D** | Canvas 2D, SVG, HTML/CSS in headless Chrome. No three.js | kinetic type, motion graphics, infographics, explainers, flat/paper/editorial | about 5 s per second of video; a 90 s reel about 29 min with voice and music |
+| **2. three.js 3D** | three.js for everything, text and captions included (WebGL) | stylised 3D, organic shapes, particles, abstract worlds, characters | about 5-8 s per second |
+| **3. Sculpta 3D fast** | Sculpta models, BoneDry animates, Jolteon realtime renders | products, machines, precise objects | about 15 s per second; glass looks solid |
+| **4. Sculpta 3D path-traced** | same, Jolteon path tracer | glass, liquid, reflections, premium ads | about 80 s per second; best for short hero shots |
 
-**Round 2**
-1. **Style:** in the question text, list every style in the chosen family with its number and a one-line look from `references/director.md` section 4. Offer the 3 that fit the script best as options. The user can type any other number through "Other".
-2. **Narrator voice:** Warm female US (`af_heart`), Deep male US (`am_onyx`), Calm British male (`bm_george`), British female (`bf_emma`). Suggest the one that fits the genre. Other Kokoro voices: US female `af_bella af_nicole af_sarah af_nova af_sky af_river af_jessica af_kore af_aoede af_alloy`, US male `am_michael am_adam am_eric am_liam am_puck am_echo am_fenrir am_santa`, UK `bf_alice bf_isabella bf_lily bm_daniel bm_fable bm_lewis`. Choosing "No voice" makes a silent video with `"voice": false`.
-3. **Character voices** (only if the script has speaking characters): "Auto-cast" (Claude picks a fitting voice per character, as in section 7 of the director guide), or "I'll choose" (then list each character with 3 suggested voices). Name every character in the question.
-4. **Music mood:** offer the 3 moods that fit best from `calm upbeat tense dreamy epic sad mystery`, plus "No music".
+Routes never mix. One video, one route, one visual language: in route 2 all text is three.js (`captionPlane`, `textPlane` from `/_prism/captions.js`), never an HTML overlay; in route 1 no three.js. Clips and stills fit any route. Routes 3 and 4 need the engines: run `python3 <script> status` and if they are missing say so, show the install steps it prints and offer route 1 or 2. Never fake a render.
 
-After round 2, state in one line the route, size, style, voices, mood and estimated build time, then build. Don't ask again for anything already settled. If the user picks a 3D route and `python3 <script> status` shows the engines missing, show the install steps it prints and offer 2D instead; never fake a render.
+**Round 2: look and sound** (after round 1, one AskUserQuestion):
+- **Style**: list every style in the chosen route's family from `references/director.md` section 4, by number and name with a one-line look. Recommend the best fit. The user may type any other.
+- **Narrator voice**: warm female US (`af_heart`), deep male US (`am_onyx`), calm British male (`bm_george`), British female (`bf_emma`), plus "No voice" (text only). Other Kokoro voices: `af_bella af_nicole af_sarah af_nova af_sky af_river af_jessica af_kore af_aoede af_alloy am_michael am_adam am_eric am_liam am_puck am_echo am_fenrir am_santa bf_alice bf_isabella bf_lily bm_daniel bm_fable bm_lewis`.
+- **Character voices**: only when the script has speaking characters. "Auto-cast" (Claude picks voices by age and gender, section 7 of the director guide) or "I'll choose".
+- **Music mood**: `calm upbeat tense dreamy epic sad mystery`, or "No music".
+- **References** (optional): screenshots, a video file or a URL to borrow the look from (see 1b).
 
-## 1. Pin the brief
+## 1. Script first
 
-The script, or the user's description, gives the scene list: one line per scene with what the viewer sees and hears. Without a script, write one and show it in the round 2 message. Length can run from a few seconds to 24 minutes. Named formats (`youtube`, `4k`, `shorts`, `portrait`, `square`, `dci`) remain shortcuts for `"size"`.
+Do not build anything before the script is final. If the user gave a script, use it word for word and only mark emphasis and pauses.
+Otherwise write it as a scriptwriter, using `references/director.md` sections 1 and 5:
+- a hook in the first line (no "Did you know", "In this video", "Welcome"), a turn in the middle and an ending that lands, not a summary;
+- spoken English: short and long sentences mixed, contractions, concrete nouns, one idea a line; no "unlock", "seamless", "game-changer", "in today's world";
+- the voice fits the job: a luxury ad whispers and leaves space, an explainer is quick and plain, a documentary is measured, a brand story is warm.
+Show the script with an estimated length and pacing, wait for approval, then go on.
+Delivery marks in `say`: `*word*` is stressed (and highlighted in captions), `[pause 0.6]` holds the voice, `...` is a breath.
 
-## 2. Direct, then write scenes
+## 1b. References (optional)
 
-Read `references/director.md` before planning. It covers the hook, pacing, shot sizes, camera moves, motion graphics, the style catalogue, the anti-slop checklist and sound levels. Read only the sections the job needs.
+- Screenshots or images: open each with Read and note composition, palette, type, lighting and camera.
+- Video file or URL: `python3 <script> fetch URL` (yt-dlp; only for content the user may use), then `python3 <script> analyze video.mp4` for cuts, pace, palette, motion and a contact sheet, and Read the sheet.
+- If a source cannot be opened, say so. Never claim to have watched what you could not open.
+Make a new piece in the reference's language (pacing, camera, caption treatment, palette), never a copy.
+Reference downloads and extracted frames go in the build's scratch folder and are deleted with it. Never delete files the user gave.
 
-Each scene is one self-contained HTML file that sets `window.prism = { duration, render(t) }`. Read `references/scenes.md` before writing one: no clocks, seeded randomness, fit the viewport, plus three.js and canvas patterns. Start from `templates/title.html` (2D kinetic title) or `templates/three.html` (three.js with a camera move). To preview a scene fast:
-```bash
-python3 <script> render scene.html --format shorts --draft      # preview goes to the temp dir
-```
+## 2. Audio, then pictures
+
+Order: script → voice → music, effects and ambience → visuals cut to the audio.
+- Voice first: the build voices every line and times every word. Scene length follows the voice line, plus the crossfade into the next scene.
+- Music follows the story through `"music_arc"`: energy points `"0:0.3,8:0.9,20:0.2"` (time:energy), so it can rise into the reveal and drop for a quiet line. Silence is allowed.
+- Effects: `"sfx"` per scene, a list of `{"type": "whoosh|riser|impact|hit|tick|pop|shimmer", "at": seconds into the scene}`. A riser *ends* at `at`. Use them on cuts, reveals and on-screen hits, not on every word.
+- Ambience: `"ambience": "room|wind|night|rain"` under everything, quiet.
+Then write the scenes around the timing. Read `references/director.md` before planning: hook, pacing, shot sizes, camera moves, motion graphics, the style catalogue, the anti-slop checklist and sound levels. Every scene gets a planned shot and move; never one angle for the whole video. Read `references/scenes.md` before writing a scene.
+Captions: `"caption_style": "punch|karaoke|statement|minimal"` (punch = 2-3 big words with a pop on the spoken word, for reels; karaoke = a soft pill with the spoken word lit; statement = big words rising one by one, for ads; minimal = quiet lower third for documentaries). The same style is drawn by every route.
 
 ## 3. Storyboard and build
 
 ```json
 {
-  "format": "shorts",
+  "format": "shorts", "route": "2d",
   "voice": {"name": "am_michael", "speed": 1.0},
   "cast": {"kid": "af_bella", "elder": {"name": "bm_george", "pitch": -2, "speed": 0.9}},
   "music": "epic", "music_volume": 0.15,
-  "captions": true,
+  "music_arc": "0:0.3,8:0.9,20:0.2",
+  "ambience": "night",
+  "captions": true, "caption_style": "punch",
   "transition": "fade", "transition_duration": 0.5,
   "scenes": [
     {"html": "intro.html", "say": "For a thousand years, one city ruled the world."},
-    {"html": "kid.html", "speaker": "kid", "say": "Why did it fall?", "transition": "slideleft"},
+    {"html": "kid.html", "speaker": "kid", "say": "Why did it *fall*?", "transition": "slideleft",
+     "sfx": [{"type": "whoosh", "at": 0}, {"type": "hit", "at": 1.2}]},
     {"image": "photo.jpg", "duration": 4, "zoom": true},
     {"video": "screen.mp4", "audio_volume": 0.3, "speaker": "elder", "say": "Watch closely."}
   ]
 }
 ```
+`route` is `2d`, `three`, `sculpta` or `sculpta-pt` (the four menu choices); the build refuses a scene that does not belong to its route. Route `three` scenes load `/_prism/captions.js` and draw captions with `captionPlane`; route `2d` scenes get captions drawn on a canvas over the page; Sculpta routes get the same styles burned in.
+
 A 3D scene uses `"3d": "part.sculta"` (Sculta model) with optional `"motion": "rig.bd"` (BoneDry clip), `"orbit"` (camera degrees over the scene), `"az"`, `"el"`, `"fov"`, `"fill"` (how much of the frame the object fills, lower it if Jolteon reports clipping), `"lights"`, `"engine"` (`"realtime"` or `"pt"`) and `"spp"` (path-tracer samples, default 32). Read the Sculta, BoneDry and Jolteon SKILL.md files in the engines folder before writing models; don't guess their syntax. The engines run on CPU: the Intel UHD GPU lacks the ray-tracing support Jolteon's GPU backend needs.
 
 Each scene has one source: `html`, `video`, `image` (a still with a slow zoom) or `3d`. A scene lasts its `duration` if set, else its source's length, extended to fit its `say` line (plus the crossfade out of it). The voice comes from the storyboard `voice`, then the speaker's `cast` entry, then the scene's own `voice`. A voice is a name or `{"name", "speed", "pitch"}`. Blend voices with `+`, as in `af_bella+af_nicole`. The top-level `transition` is the default for every scene; `"none"` (top level or per scene) makes a hard cut into that scene.
@@ -79,9 +96,9 @@ python3 <script> build story.json --dry-run   # plan
 python3 <script> build story.json --draft     # half-size preview
 python3 <script> build story.json             # final
 ```
-Final videos go to `~/Prism-Production/` (`PRISM_OUT_DIR`) and never overwrite: a taken name gets `-2`. Drafts and contact sheets go to the temp dir. A build deletes its `.prism/` cache when done; pass `--keep` while iterating, so a rebuild redoes only what changed.
+Final videos go to `PRISM_OUT_DIR` (set to `~/EscaNor/Prism-Production` here; default `~/Prism-Production`) and never overwrite: a taken name gets `-2`. Drafts and contact sheets go to the temp dir. A clean build deletes its `.prism/` cache; if the review flags problems the cache is kept so the fix re-renders only what changed. Pass `--keep` while iterating.
 
-Work in a scratch folder (for example `/tmp/prism-<name>/`) for scenes and the storyboard. Once the user has the final video, delete that folder.
+**Cleanup.** Work in a scratch folder (`/tmp/prism-<name>/`): scenes, storyboard, downloaded references, extracted frames, voice and music files. After the final video is saved and its review is clean, delete that folder and `/tmp/prism/*-sheet.png`. Never delete the final video, files the user gave, anything outside the scratch folder, or anything when the build failed.
 
 Voices: US `af_heart` `af_bella` `af_nicole` `am_michael` `am_fenrir`, UK `bf_emma` `bm_george` `bm_lewis`, and more with the `af_`/`am_`/`bf_`/`bm_` prefixes. For a child, use a light female voice with `pitch` +2 to +4. For an old man, use `bm_george` with `pitch` -2 and `speed` 0.9. Music moods are `calm` `upbeat` `tense` `dreamy` `epic` `sad` `mystery`, or give a file. Captions are timed to each word, and the spoken word is highlighted. Run `python3 <script> formats` for every transition.
 

@@ -93,6 +93,12 @@ def kokoro():
     return _kokoro
 
 
+def clean_say(text, keep_pauses=False):
+    """Script text -> what the voice reads: emphasis stars dropped, pause marks dropped unless kept."""
+    text = re.sub(r"\*([^*]+)\*", r"\1", text)
+    return text if keep_pauses else re.sub(r"\s*\[pause\s*[\d.]+\]\s*", " ", text).strip()
+
+
 def check_voice(speed, pitch):
     if not -6 <= pitch <= 6:
         die("--pitch must be between -6 and 6 semitones")
@@ -119,11 +125,25 @@ def speak(text, out, voice="af_heart", speed=1.0, pitch=0.0):
     # pitch by resampling; ask Kokoro for the inverse speed so the pace stays as asked
     ratio = 2 ** (pitch / 12)
     speed = min(2.0, max(0.5, speed / ratio))
-    # one sentence at a time: keeps each chunk under Kokoro's token limit and gives natural pauses
-    sentences = [s for s in re.split(r"(?<=[.!?…])\s+", text.strip()) if s.strip()] or [text]
+    # one sentence at a time: keeps each chunk under Kokoro's token limit and gives natural pauses.
+    # Delivery marks: *word* = emphasis (stars dropped here, kept by captions); [pause 0.8] = a held beat;
+    # "..." or " - " = a longer breath. Gaps follow the punctuation, so the read is not metronomic.
+    text = clean_say(text, keep_pauses=True)
+    sentences, pauses = [], []
+    for chunk in re.split(r"\[pause\s*([\d.]+)\]", text):
+        if re.fullmatch(r"[\d.]+", chunk or ""):
+            if pauses:
+                pauses[-1] += float(chunk)
+            continue
+        for s in re.split(r"(?<=[.!?…])\s+|\s+-\s+", chunk.strip()):
+            if s.strip():
+                sentences.append(s.strip())
+                pauses.append(0.45 if s.endswith(("...", "…")) else 0.28 if s[-1] in ".!?" else 0.2)
+    sentences = sentences or [text]
+    pauses = pauses or [0.0]
     parts, sr, words, t = [], 24000, [], 0.0
-    gap = int(0.18 * 24000)
-    for s in sentences:
+    for s, pause in zip(sentences, pauses):
+        gap = int(pause * 24000)
         samples, sr = k.create(s, voice=style, speed=speed, lang=lang)
         x = trim(np.asarray(samples, dtype=np.float32), sr)
         if ratio != 1:
@@ -175,6 +195,114 @@ def place(track, start, sound):
     end = min(len(track), start + len(sound))
     if start < end:
         track[start:end] += sound[:end - start]
+
+
+def ramp(x, lo, hi):
+    return np.clip((x - lo) / (hi - lo), 0.0, 1.0)
+
+
+def parse_arc(spec, duration):
+    """"0:0.3,12:0.6,20:1,26:0" -> (times, energies) for np.interp. Energy 0 is silence (a drop before a reveal);
+    two points close together make a sudden change, far apart a slow build."""
+    try:
+        pts = sorted((float(t), float(e)) for t, e in (p.split(":") for p in spec.split(",") if p.strip()))
+    except ValueError:
+        die(f"bad --arc {spec!r}: use time:energy pairs, e.g. 0:0.3,10:0.8,18:1")
+    if not pts or any(not 0 <= e <= 1 for _, e in pts):
+        die("--arc energies must be between 0 and 1")
+    return np.array([t for t, _ in pts]), np.array([e for _, e in pts])
+
+
+# ---------------------------------------------------------------- sound effects
+
+def noise(rng, n):
+    return rng.standard_normal(n).astype(np.float32)
+
+
+def lowpass(x, cutoff):
+    """One-pole low-pass; cutoff may be an array (a sweep)."""
+    a = np.exp(-2 * np.pi * np.broadcast_to(np.asarray(cutoff, dtype=np.float64), x.shape) / SR).tolist()
+    out, prev = [], 0.0
+    for s, k in zip(x.tolist(), a):       # plain floats: ~0.1 s per second of audio, effects are short
+        prev = (1 - k) * s + k * prev
+        out.append(prev)
+    return np.asarray(out, np.float32)
+
+
+def sfx_sound(kind, length, rng):
+    """One effect as a mono float array. Short, synthesized, no samples."""
+    n = int(length * SR)
+    t = np.arange(n) / SR
+    if kind == "whoosh":      # filtered noise swelling then passing
+        shape = np.sin(np.pi * np.clip(t / length, 0, 1)) ** 2
+        x = lowpass(noise(rng, n), 300 + 3500 * shape) * shape
+    elif kind == "riser":     # noise and a rising tone building into the next beat
+        shape = (t / length) ** 2
+        x = lowpass(noise(rng, n), 400 + 6000 * shape) * shape * 0.7 + np.sin(
+            2 * np.pi * np.cumsum(180 + 700 * shape) / SR) * shape * 0.3
+    elif kind == "impact":    # sub drop plus a short noise burst
+        sweep = 2 * np.pi * np.cumsum(38 + 90 * np.exp(-t / 0.05)) / SR
+        x = np.sin(sweep) * np.exp(-t / 0.45) + lowpass(noise(rng, n), 2500) * np.exp(-t / 0.04) * 0.5
+    elif kind == "hit":       # a short punchy accent for a word landing
+        sweep = 2 * np.pi * np.cumsum(60 + 140 * np.exp(-t / 0.02)) / SR
+        x = np.sin(sweep) * np.exp(-t / 0.12) + noise(rng, n) * np.exp(-t / 0.01) * 0.3
+    elif kind == "tick":      # UI tick / counter
+        x = np.sin(2 * np.pi * 2400 * t) * np.exp(-t / 0.008)
+    elif kind == "pop":       # text or shape popping in
+        x = np.sin(2 * np.pi * np.cumsum(900 - 500 * np.minimum(1, t / 0.06)) / SR) * np.exp(-t / 0.05)
+    elif kind == "shimmer":   # glints for product shine, sparkles
+        x = sum(np.sin(2 * np.pi * f * t + rng.uniform(0, 6.28)) * np.exp(-t / (0.4 + 0.2 * k))
+                for k, f in enumerate(rng.uniform(2500, 6500, 7))) / 4 * np.minimum(1, t / 0.01)
+    elif kind in ("room", "wind", "night", "rain"):   # ambience beds, looped by the caller
+        if kind == "room":
+            x = lowpass(noise(rng, n), 180) * 0.6 + 0.04 * np.sin(2 * np.pi * 60 * t)
+        elif kind == "wind":
+            x = lowpass(noise(rng, n), 250 + 200 * np.sin(2 * np.pi * t / 7) ** 2) * (0.6 + 0.4 * np.sin(2 * np.pi * t / 5) ** 2)
+        elif kind == "rain":
+            x = lowpass(noise(rng, n), 5000) * 0.25 + lowpass(noise(rng, n), 900) * 0.4
+        else:                 # night: low air plus sparse crickets
+            x = lowpass(noise(rng, n), 200) * 0.4
+            for p in rng.integers(0, max(1, n - SR // 4), max(1, int(length * 1.5))):
+                m = int(0.12 * SR)
+                place(x, p, np.sin(2 * np.pi * 4300 * t[:m]) * (np.sin(2 * np.pi * 30 * t[:m]) > 0) * 0.12 * np.exp(-t[:m] / 0.05))
+    else:
+        die(f"unknown effect {kind!r}. Effects: {', '.join(SFX)}")
+    return x / max(1e-9, np.abs(x).max())
+
+
+SFX = {"whoosh": 0.7, "riser": 2.0, "impact": 1.6, "hit": 0.5, "tick": 0.08, "pop": 0.15, "shimmer": 1.4,
+       "room": 8.0, "wind": 8.0, "night": 8.0, "rain": 8.0}
+AMBIENCE = ("room", "wind", "night", "rain")
+
+
+def cmd_sfx(a):
+    """A whole-length effects track: each job {type, at, gain, length?}; an ambience bed under everything.
+    A riser ends at `at` (it builds into the moment); every other effect starts at it."""
+    jobs = json.loads(Path(a.jobs).read_text())
+    rng = np.random.default_rng(a.seed)
+    total = int(a.duration * SR)
+    track = np.zeros(total, np.float32)
+    if a.ambience:
+        bed = sfx_sound(a.ambience, SFX[a.ambience], rng) * a.ambience_gain
+        fade = int(0.5 * SR)                         # crossfade the loop seam
+        bed[:fade] *= np.linspace(0, 1, fade)
+        bed[-fade:] *= np.linspace(1, 0, fade)
+        step = len(bed) - fade
+        for p in range(0, total, step):
+            place(track, p, bed)
+    for j in jobs:
+        kind = j["type"]
+        if kind not in SFX or kind in AMBIENCE:
+            die(f"unknown effect {kind!r}. Effects: {', '.join(k for k in SFX if k not in AMBIENCE)}")
+        length = float(j.get("length", SFX[kind]))
+        x = sfx_sound(kind, length, rng) * float(j.get("gain", 0.5))
+        start = float(j["at"]) - (length if kind == "riser" else 0)
+        place(track, max(0, int(start * SR)), x[max(0, -int(start * SR)):])
+    peak = np.abs(track).max()
+    if peak > 0.95:
+        track *= 0.95 / peak
+    write_wav(a.out, track, SR)
+    print(f"{a.out}  {a.duration:.2f}s  {len(jobs)} effect(s){', ' + a.ambience if a.ambience else ''}")
 
 
 def cmd_music(a):
@@ -230,7 +358,7 @@ def cmd_music(a):
                 tt = np.arange(ln) / SR
                 pluck = (np.sin(2 * np.pi * f * tt) + 0.3 * np.sin(4 * np.pi * f * tt)) * env(ln, 0.003, 0.25)
                 place(lead, p, pluck * (0.8 + 0.2 * rng.random()))
-        if m["drums"]:                     # soft kick on 1 and 3, hat on the off-beats
+        if m["drums"] or a.arc:            # soft kick on 1 and 3, hat on the off-beats (arc: only at high energy)
             for k in range(4):
                 p = int((b * bar + k * beat) * SR)
                 if k % 2 == 0:
@@ -240,24 +368,22 @@ def cmd_music(a):
                     place(hits, p, np.sin(sweep) * env(ln, 0.002, 0.12))
                 ln = int(0.06 * SR)
                 place(hits, p + int(beat / 2 * SR), np.diff(rng.standard_normal(ln + 1)) * env(ln, 0.001, 0.015) * 0.12)
-    mix = 0.30 * pad / max(1e-9, np.abs(pad).max()) + 0.45 * low / max(1e-9, np.abs(low).max())
-    if lead.any():
-        mix_l = mix + 0.30 * lead / np.abs(lead).max()
-        lag = int(0.011 * SR)              # tiny delay on one side widens the arpeggio
-        mix_r = mix + 0.30 * np.concatenate([np.zeros(lag), lead[:-lag]]) / np.abs(lead).max()
-    else:
-        mix_l = mix_r = mix
-    if hits.any():
-        mix_l = mix_l + 0.5 * hits / np.abs(hits).max()
-        mix_r = mix_r + 0.5 * hits / np.abs(hits).max()
-    st = np.stack([mix_l, mix_r], axis=1)
-    if looped:
-        k = int(comp * SR)
-        st[:n - k] += st[k:]
-        st = st[:k]
-    peak = np.abs(st).max()
-    st = (st * (0.7 / peak) if peak > 0 else st).astype(np.float32)
-    total, k = int(a.duration * SR), len(st)
+    lag = int(0.011 * SR)                  # tiny delay on one side widens the arpeggio
+    stems = []                             # (left, right) per layer: pad, bass, arpeggio, drums
+    for x, g in ((pad, 0.30), (low, 0.45), (lead, 0.30), (hits, 0.5)):
+        x = g * x / max(1e-9, np.abs(x).max())
+        right = np.concatenate([np.zeros(lag), x[:-lag]]) if x is lead else x
+        st = np.stack([x, right], axis=1)
+        if looped:
+            k = int(comp * SR)
+            st[:n - k] += st[k:]
+            st = st[:k]
+        stems.append(st.astype(np.float32))
+    # loudness is set from the full mix, so an arc only ever takes layers away from it
+    peak = np.abs(sum(stems)).max()
+    stems = [s * (0.7 / peak) if peak > 0 else s for s in stems]
+    arc = parse_arc(a.arc, a.duration) if a.arc else None
+    total, k = int(a.duration * SR), len(stems[0])
     with wave.open(str(a.out), "wb") as w:   # streamed in 10 s chunks
         w.setnchannels(2)
         w.setsampwidth(2)
@@ -266,7 +392,13 @@ def cmd_music(a):
             idx = np.arange(i, min(total, i + 10 * SR))
             tt = idx / SR
             fade = np.minimum(1.0, np.minimum(tt / 1.0, np.maximum(0.0, a.duration - tt) / 2.0))
-            x = np.clip(st[idx % k] * fade[:, None], -1, 1)
+            if arc is None:
+                x = sum(s[idx % k] for s in stems)
+            else:   # energy picks the layers: pad always, bass from 0.25, arpeggio from 0.45, drums from 0.7
+                e = np.interp(tt, *arc)
+                gains = (0.55 + 0.45 * e, ramp(e, 0.2, 0.4), ramp(e, 0.4, 0.6), ramp(e, 0.65, 0.85))
+                x = sum(s[idx % k] * g[:, None] for s, g in zip(stems, gains)) * ramp(e, 0.0, 0.08)[:, None]
+            x = np.clip(x * fade[:, None], -1, 1)
             w.writeframes((x * 32767).astype("<i2").tobytes())
     print(f"{a.out}  {a.duration:.2f}s  {a.mood} seed {a.seed}")
 
@@ -288,12 +420,20 @@ def main():
     mu.add_argument("--mood", default="calm")
     mu.add_argument("--duration", type=float, required=True)
     mu.add_argument("--seed", type=int, default=1)
+    mu.add_argument("--arc", help="energy over time, time:energy pairs (0-1), e.g. 0:0.3,12:0.7,20:1,26:0.2")
+    fx = sub.add_parser("sfx")
+    fx.add_argument("jobs", help="JSON list of {type, at, gain, length}")
+    fx.add_argument("-o", "--out", required=True)
+    fx.add_argument("--duration", type=float, required=True)
+    fx.add_argument("--ambience", choices=AMBIENCE)
+    fx.add_argument("--ambience-gain", type=float, default=0.12)
+    fx.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     if a.cmd == "voice":
         check_voice(a.speed, a.pitch)
-    if a.cmd == "music" and not 0 < a.duration <= 3600:
+    if a.cmd in ("music", "sfx") and not 0 < a.duration <= 3600:
         die("--duration must be between 0 and 3600 seconds")
-    {"voice": cmd_voice, "voices": cmd_voices, "music": cmd_music}[a.cmd](a)
+    {"voice": cmd_voice, "voices": cmd_voices, "music": cmd_music, "sfx": cmd_sfx}[a.cmd](a)
 
 
 if __name__ == "__main__":

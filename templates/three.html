@@ -2,10 +2,11 @@
 <!-- Prism scene: three.js 3D. Copy, then change the mesh, lights and camera path in render(t). -->
 <html><head><meta charset="utf-8">
 <style>html,body{margin:0;height:100%;background:#05060a;overflow:hidden}canvas{display:block}</style>
-<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js"}}</script>
+<script type="importmap">{"imports":{"three":"/_prism/three/three.module.js","three/addons/":"/_prism/three/addons/"}}</script>
 </head><body>
 <script type="module">
 import * as THREE from "three";
+import { captionPlane, textPlane } from "/_prism/captions.js";   // this route draws ALL text in WebGL
 
 const W = innerWidth, H = innerHeight;
 const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
@@ -17,6 +18,8 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color("#05060a");
 scene.fog = new THREE.Fog("#05060a", 6, 16);
 const camera = new THREE.PerspectiveCamera(W > H ? 40 : 60, W / H, 0.1, 100);
+scene.add(camera);                                           // captions ride on the camera
+const captions = captionPlane(THREE, camera, { distance: 0.5 });   // the voice line, word-timed
 
 const knot = new THREE.Mesh(
   new THREE.TorusKnotGeometry(1, 0.32, 256, 32),
@@ -46,6 +49,7 @@ window.prism = {
     stars.rotation.y = t * 0.03;
     camera.position.set(Math.sin(p * Math.PI) * 2.5, 0.6, 7 - p * 2);   // slow dolly-in with an arc
     camera.lookAt(0, 0, 0);
+    captions.update(t);
     renderer.render(scene, camera);
   },
 };
