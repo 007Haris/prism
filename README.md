@@ -1,5 +1,7 @@
 # Prism
 
+![Prism: a Claude skill that makes videos from code](assets/banner.png)
+
 A Claude Code skill for making and editing videos with code only. Ask Claude for "a 60-second YouTube Short about the Roman Empire" or "the 5 best clips from this podcast as vertical shorts", and Prism writes each scene as an HTML page, records it frame by frame in headless Chrome, and adds a local voiceover, music, captions and transitions with ffmpeg.
 
 No API keys, no subscriptions, no Blender. It works with any Claude model (Opus, Sonnet or Haiku).
